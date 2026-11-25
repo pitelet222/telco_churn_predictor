@@ -11,6 +11,8 @@ Covers:
     - Model metadata loading
 """
 
+from typing import ClassVar
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -23,7 +25,9 @@ from app.churn_service import (
     _format_shap_factor,
     get_decision_threshold,
     get_model_metadata,
+    model_what_if,
     predict_churn,
+    risk_level_for,
 )
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -187,8 +191,11 @@ class TestPredictChurn:
         expected_keys = {
             "churn_probability",
             "risk_level",
+            "retention_flag",
+            "decision_threshold",
             "risk_factors",
             "risk_source",
+            "model_what_if",
             "customer_summary",
         }
         assert set(result.keys()) == expected_keys
@@ -260,34 +267,78 @@ class TestPredictChurn:
 
 
 class TestRiskLevels:
-    """Verify that churn probabilities map to the correct risk levels.
+    """risk_level is a relative band (OOF score quantiles); retention_flag is
+    the decision at the threshold. The two are returned separately."""
 
-    Boundaries are relative to the serving decision threshold
-    (get_decision_threshold(): model_metadata.json -> decision_threshold,
-    or the CHURN_THRESHOLD override), mirroring predict_churn.
-    """
+    BANDS: ClassVar[dict] = {
+        "labels": ["Low", "Medium", "High", "Very High"],
+        "cutoffs": [0.12, 0.35, 0.60],
+    }
+
+    @pytest.mark.parametrize("proba,expected_level", [
+        (0.05, "Low"),
+        (0.12, "Medium"),      # a score equal to a cutoff goes to the upper band
+        (0.30, "Medium"),
+        (0.35, "High"),
+        (0.59, "High"),
+        (0.60, "Very High"),
+        (0.99, "Very High"),
+    ])
+    def test_bands_come_from_metadata_cutoffs(self, proba, expected_level):
+        assert risk_level_for(proba, 0.5, self.BANDS) == expected_level
+
+    def test_band_does_not_depend_on_threshold(self):
+        assert risk_level_for(0.30, 0.1, self.BANDS) == risk_level_for(0.30, 0.9, self.BANDS)
 
     @pytest.mark.parametrize("proba_factor,expected_level", [
-        (0.25, "Low"),        # < threshold * 0.5
-        (0.75, "Medium"),     # < threshold
-        (1.25, "High"),       # < threshold * 1.5
-        (1.75, "Very High"),  # >= threshold * 1.5
+        (0.25, "Low"),
+        (0.75, "Medium"),
+        (1.25, "High"),
+        (1.75, "Very High"),
     ])
-    def test_risk_level_boundaries(self, proba_factor, expected_level):
-        """Each probability (relative to the decision threshold) maps to the correct risk level."""
-        threshold = get_decision_threshold()
-        proba = threshold * proba_factor
+    def test_legacy_fallback_without_risk_bands(self, proba_factor, expected_level):
+        threshold = 0.2
+        assert risk_level_for(threshold * proba_factor, threshold, None) == expected_level
 
-        if proba < threshold * 0.5:
-            risk = "Low"
-        elif proba < threshold:
-            risk = "Medium"
-        elif proba < threshold * 1.5:
-            risk = "High"
-        else:
-            risk = "Very High"
+    def test_retention_flag_matches_threshold(self, high_risk_customer, low_risk_customer):
+        for customer in (high_risk_customer, low_risk_customer):
+            result = predict_churn(customer)
+            threshold = get_decision_threshold()
+            assert result["decision_threshold"] == pytest.approx(threshold, abs=1e-4)
+            assert result["retention_flag"] == (result["churn_probability"] >= threshold - 1e-4)
+        assert predict_churn(high_risk_customer)["retention_flag"] is True
 
-        assert risk == expected_level
+    def test_predict_uses_metadata_bands(self, high_risk_customer, monkeypatch):
+        import app.churn_service as svc
+
+        everything_low = {"labels": ["Low", "Medium", "High", "Very High"],
+                          "cutoffs": [0.999, 0.9995, 0.9999]}
+        monkeypatch.setattr(svc, "get_risk_bands", lambda: everything_low)
+        result = predict_churn(high_risk_customer)
+        assert result["risk_level"] == "Low"
+        # The band is descriptive only: the action flag still follows the threshold.
+        assert result["retention_flag"] is True
+
+
+class TestModelWhatIf:
+    """model_what_if re-scores with one field changed; labelled not causal."""
+
+    def test_scenarios_cover_other_contracts(self, high_risk_customer):
+        scenarios = model_what_if(high_risk_customer)
+        assert {s["to_value"] for s in scenarios} == {"One year", "Two year"}
+        assert all(s["from_value"] == "Month-to-month" for s in scenarios)
+        assert all(s["label"] == "model what-if (not causal)" for s in scenarios)
+
+    def test_delta_matches_rescore(self, high_risk_customer):
+        base = predict_churn(high_risk_customer)["churn_probability"]
+        for s in model_what_if(high_risk_customer):
+            rescored = predict_churn({**high_risk_customer, s["field"]: s["to_value"]})
+            assert s["churn_probability"] == pytest.approx(rescored["churn_probability"], abs=1e-4)
+            assert s["delta_pp"] == pytest.approx((rescored["churn_probability"] - base) * 100, abs=0.06)
+
+    def test_included_in_prediction(self, low_risk_customer):
+        result = predict_churn(low_risk_customer)
+        assert {s["to_value"] for s in result["model_what_if"]} == {"Month-to-month", "One year"}
 
 
 # ═══════════════════════════════════════════════════════════════════════════

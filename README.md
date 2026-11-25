@@ -214,6 +214,16 @@ The threshold is **chosen on out-of-fold predictions from the training set, neve
 
 The chosen cutoff is saved as `decision_threshold` in `models/model_metadata.json`, and the OOF and test numbers are saved under `threshold_analysis`. The API reads the cutoff from there, so it always matches the artifacts it was tuned for. `CHURN_THRESHOLD` is only an optional override, and the service logs a warning when it differs from the trained value. Re-run `python -m src.train` to recompute it, and tune `COST_FALSE_NEGATIVE`/`COST_FALSE_POSITIVE` to match actual retention-offer economics.
 
+### Risk Bands vs. Retention Flag
+`/predict` returns two separate signals:
+
+| Field | Meaning | Source |
+|---|---|---|
+| `retention_flag` | **The decision**: `churn_probability >= decision_threshold` (cost-optimal cutoff above). Use this to decide whether to act. | `decision_threshold` |
+| `risk_level` | **A relative band**: where the score ranks among the out-of-fold ensemble scores of the training set. Low = bottom 50%, Medium = 50th–75th percentile, High = 75th–90th, Very High = top 10%. | `model_metadata.json` → `risk_bands` |
+
+`src/risk_bands.py` computes the band cutoffs in `src/train.py` from the same OOF predictions used for the threshold (never the test set), and also stores the OOF score deciles and each band's share and observed OOF churn rate (`risk_bands.oof_band_summary`), as a check that the bands are ordered by actual churn. The old bands were multiples of the threshold (0.5×, 1×, 1.5×), so with a low cost-optimal cutoff most customers landed in "High"/"Very High". The bands and the flag can disagree: with a 5:1 cost ratio the cutoff can sit below the median score, so a "Low"-band customer can still be flagged. Metadata written before `risk_bands` existed falls back to the old rule with a warning until you retrain.
+
 ### Probability Calibration
 Tree ensembles (Gradient Boosting, CatBoost) tend to be overconfident. `src/train.py` fits an isotonic `CalibratedClassifierCV` for both during training and reports the Brier score before/after (`model_metadata.json` → `calibration`) — currently a diagnostic only; the deployed `gradient_boosting.pkl`/`catboost_model.pkl` stay uncalibrated because `app/churn_service.py` builds a SHAP `TreeExplainer` directly from those artifacts.
 
@@ -224,6 +234,11 @@ The risk factors returned by `/predict` explain the probability the API actually
 - Logistic Regression: interventional SHAP of `sigmoid(log-odds)`, estimated with vectorised, fixed-seed antithetic permutation sampling (exactly additive, deterministic, error of a few tenths of a percentage point). `LinearExplainer` alone would only explain the log-odds.
 
 For every prediction, `base_value + sum(SHAP values) = served churn probability`, where `base_value` is the ensemble's mean probability over the background set, so each factor is reported in **percentage points of churn probability**. The background is 100 scaled training rows, sampled with `RANDOM_STATE` and saved by `src/train.py` as `models/shap_background.csv`. The explainer is built once at API startup and takes a few tens of milliseconds per request. If shap cannot be loaded, `/predict` falls back to the manual EDA rules (`risk_source: "manual"`).
+
+SHAP values are **attributions of the model's score, not causal effects**: "Customer tenure: 3 months, +18 pp" means the model associates that value with a higher score for this customer relative to the background average, not that this customer's churn would drop by 18 points if something changed.
+
+### Model What-If (Not Causal)
+`/predict` also returns `model_what_if`: the customer re-scored by the same ensemble with only `Contract` changed (`app/churn_service.py` → `model_what_if`), e.g. for the high-risk test customer (`tests/conftest.py`, current artifacts) `Month-to-month -> Two year: 64.8% -> 35.7% (-29.1 pp)`. Every other field (tenure, charges, ...) is held fixed, and the model learned from observational data in which customers who chose long contracts differ in many unrecorded ways, so this is a property of the model, **not the expected effect of offering a contract**. The LLM receives it under the heading "Model what-if (not causal)" and is instructed to quote it only with that label. Measuring what a retention offer actually does requires an A/B test, or an uplift model (e.g. a two-model/T-learner or `causalml`) trained on data where the offer was randomised.
 
 ### Bias-Variance: Train-Test Gap & Regularization
 `compute_overfitting_gap()` in `src/evaluate.py` compares train vs. test ROC-AUC/PR-AUC for every model and the ensemble, logging the gap to `model_metadata.json` → `per_model_train_test_gap` / `ensemble` (`roc_auc_gap`, `pr_auc_gap`) on every training run:
@@ -255,11 +270,13 @@ User fills customer form (sidebar)
         ↓
 churn_service.py → encodes features → scales → 3 models predict → average probability
         ↓
-Returns: churn_probability, risk_level, risk_factors, customer_summary
+Returns: churn_probability, risk_level (OOF band), retention_flag, risk_factors,
+         model_what_if (not causal), customer_summary
         ↓
 llm_client.py → sends prediction context to GPT-4o-mini (retention specialist persona)
         ↓
 GPT generates: risk explanation + 2-3 retention actions + agent script
+               (factors framed as associations; no invented effect sizes)
         ↓
 app.py renders everything in Streamlit chat UI (supports follow-up questions)
 ```
@@ -267,7 +284,7 @@ app.py renders everything in Streamlit chat UI (supports follow-up questions)
 ### Features
 - **Real-time churn scoring**: Fill customer profile → instant prediction
 - **Risk factor detection**: Highlights specific churn drivers (contract type, payment method, tenure, etc.)
-- **AI retention advice**: GPT generates personalised strategies with estimated impact
+- **AI retention advice**: GPT generates personalised strategies. The prompt forbids invented effect sizes ("reduces churn by X%"): risk factors are presented as associations, and the only numbers it may quote are the labelled model what-if re-scores
 - **Agent scripts**: Ready-to-use phrases for customer conversations
 - **Multi-turn chat**: Follow-up questions like "What if we offer a 1-year contract?"
 - **General chat mode**: Ask about churn KPIs and retention best practices without a customer loaded
@@ -293,7 +310,7 @@ A **FastAPI REST service** that exposes the churn prediction model over HTTP, al
 |---|---|---|
 | `GET` | `/health` | Liveness probe — returns `{"status": "ok", "version": "1.0.0"}` |
 | `GET` | `/model/metadata` | Training metrics, model components, and training date |
-| `POST` | `/predict` | Accepts a customer profile, returns churn probability + risk level + SHAP factors |
+| `POST` | `/predict` | Accepts a customer profile, returns churn probability + risk band + retention flag + SHAP factors + model what-if (not causal) |
 | `POST` | `/advice` | Runs prediction + calls GPT for personalised retention strategies |
 
 ### Architecture
@@ -404,7 +421,7 @@ The app will open at `http://localhost:8501`.
 ### Streamlit Chatbot
 1. **Fill in customer details** in the sidebar (gender, tenure, contract, services, charges, etc.)
 2. Click **"🔍 Predict Churn Risk"**
-3. View the **churn probability**, **risk level** (Low/Medium/High/Very High), and **risk factors**
+3. View the **churn probability**, **risk band** (Low/Medium/High/Very High, relative to training scores), the **retention action flag** (score ≥ decision threshold), the **risk factors** and the **model what-if (not causal)** contract re-scores
 4. Read the **AI-generated retention strategy** with specific actions and an agent script
 5. Ask **follow-up questions** in the chat (e.g., "What discount should we offer?")
 
@@ -432,7 +449,8 @@ customer = {
 
 response = requests.post("http://127.0.0.1:8000/predict", json=customer)
 print(response.json())
-# → {"churn_probability": 0.7576, "risk_level": "Very High", ...}
+# → {"churn_probability": 0.7576, "risk_level": "Very High", "retention_flag": true,
+#    "decision_threshold": 0.17, "model_what_if": [...], ...}
 ```
 
 ---

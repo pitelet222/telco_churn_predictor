@@ -141,8 +141,15 @@ if result:
     with col_a:
         st.metric("Churn Probability", f"{prob*100:.1f}%")
     with col_b:
-        st.markdown(f'Risk Level: <span class="{risk_class}">{risk}</span>',
+        st.markdown(f'Risk Band: <span class="{risk_class}">{risk}</span>',
                     unsafe_allow_html=True)
+        if "retention_flag" in result:
+            flag = "Yes" if result["retention_flag"] else "No"
+            st.markdown(
+                f"**Retention action:** {flag} "
+                f"(score ≥ {result['decision_threshold'] * 100:.1f}% threshold)"
+            )
+        st.caption("Band = rank among training scores; action = cost-optimal cutoff.")
     with col_c:
         if result["risk_factors"]:
             source = result.get("risk_source", "unknown")
@@ -150,6 +157,14 @@ if result:
             st.markdown(f"**⚠️ Risk Factors** · _{source_label}_")
             for f in result["risk_factors"]:
                 st.markdown(f"- {f}")
+        if result.get("model_what_if"):
+            st.markdown("**Model what-if (not causal)**")
+            for s in result["model_what_if"]:
+                st.markdown(
+                    f"- {s['field']} → {s['to_value']}: model score "
+                    f"{s['churn_probability'] * 100:.1f}% ({s['delta_pp']:+.1f} pp)"
+                )
+            st.caption("Re-score with one field changed; not the effect of an offer (needs an A/B test).")
 
     st.divider()
 

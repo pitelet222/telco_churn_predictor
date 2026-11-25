@@ -1,7 +1,8 @@
 """
 Churn Prediction Service
 Loads the trained ensemble model + scaler and exposes a predict function
-that returns churn probability and risk level for a single customer.
+that returns churn probability, a relative risk band and the binary retention
+flag for a single customer.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from app.explainer import BACKGROUND_FILENAME, EnsembleExplainer, Explanation
 from config import settings
 from log_config import get_logger
 from src.data_preprocessing import FEATURE_COLUMNS, transform_record
+from src.risk_bands import assign_risk_level, legacy_risk_level
 
 logger = get_logger(__name__)
 
@@ -166,6 +168,38 @@ def get_decision_threshold() -> float:
     return _threshold_cache[1]
 
 
+# ── Risk bands ──────────────────────────────────────────────────────────────
+_legacy_band_warned = False
+
+
+def get_risk_bands() -> dict[str, Any] | None:
+    """OOF score-quantile band cutoffs from model_metadata.json, or None."""
+    _, _, metadata = _load_artifacts()
+    bands = (metadata or {}).get("risk_bands") or None
+    if bands and bands.get("labels") and bands.get("cutoffs"):
+        return bands
+    return None
+
+
+def risk_level_for(proba: float, threshold: float, risk_bands: dict[str, Any] | None) -> str:
+    """Relative risk band for a served probability.
+
+    Uses the out-of-fold score quantiles stored by src/train.py
+    (``risk_bands``). Metadata written before those existed falls back to the
+    old multiples-of-threshold rule, with a one-time warning.
+    """
+    global _legacy_band_warned
+    if risk_bands is not None:
+        return assign_risk_level(proba, risk_bands)
+    if not _legacy_band_warned:
+        logger.warning(
+            "model_metadata.json has no risk_bands; using legacy threshold-multiple "
+            "bands. Retrain (python -m src.train) to get OOF quantile bands."
+        )
+        _legacy_band_warned = True
+    return legacy_risk_level(proba, threshold)
+
+
 # Order of the served components and their names in model_metadata.json.
 _COMPONENT_NAMES = {
     "lr": "Logistic Regression",
@@ -236,6 +270,63 @@ def _encode_customer(raw: dict) -> pd.DataFrame:
     return transform_record(record)
 
 
+# ── Scoring ─────────────────────────────────────────────────────────────────
+def _score(customer_data: dict) -> tuple[float, pd.DataFrame, pd.DataFrame]:
+    """Served ensemble P(churn) plus the unscaled and scaled feature rows."""
+    models, scaler, _ = _load_artifacts()
+    if scaler is None:
+        raise RuntimeError("Scaler failed to load from artifacts")
+    features = _encode_customer(customer_data)
+    features_scaled = pd.DataFrame(
+        scaler.transform(features), columns=features.columns
+    )
+    # Soft voting: weighted average of the components' P(churn)
+    weights = get_ensemble_weights()
+    proba = float(sum(
+        weights[name] * m.predict_proba(features_scaled)[0][1]
+        for name, m in models.items()
+    ))
+    return proba, features, features_scaled
+
+
+# Fields re-scored by model_what_if, and the alternative values tried.
+WHAT_IF_FIELDS: dict[str, list[str]] = {
+    "Contract": ["Month-to-month", "One year", "Two year"],
+}
+
+WHAT_IF_LABEL = "model what-if (not causal)"
+
+
+def model_what_if(customer_data: dict, base_proba: float | None = None) -> list[dict[str, Any]]:
+    """Re-score the customer with one field changed at a time.
+
+    This is a property of the predictive model, NOT a causal effect: every
+    other field (tenure, charges, ...) is held fixed, and the model learned
+    associations from observational data (customers who chose longer
+    contracts differ in many unrecorded ways). Measuring the real effect of
+    an offer needs an A/B test or an uplift model trained on treatment data.
+    """
+    record = {**DEFAULT_CUSTOMER, **{k: v for k, v in customer_data.items() if v is not None}}
+    if base_proba is None:
+        base_proba, _, _ = _score(record)
+    scenarios = []
+    for field, options in WHAT_IF_FIELDS.items():
+        current = record.get(field)
+        for value in options:
+            if value == current:
+                continue
+            proba, _, _ = _score({**record, field: value})
+            scenarios.append({
+                "field": field,
+                "from_value": str(current),
+                "to_value": value,
+                "churn_probability": round(proba, 4),
+                "delta_pp": round((proba - base_proba) * 100, 1),
+                "label": WHAT_IF_LABEL,
+            })
+    return scenarios
+
+
 # ── Public API ──────────────────────────────────────────────────────────────
 def predict_churn(customer_data: dict) -> dict:
     """
@@ -249,37 +340,26 @@ def predict_churn(customer_data: dict) -> dict:
     Returns
     -------
     dict with keys:
-        churn_probability  – float 0-1
-        risk_level         – "Low" / "Medium" / "High" / "Very High"
-        risk_factors       – list[str] key drivers for this customer
-        recommendation     – str short retention suggestion
+        churn_probability  – float 0-1 (served ensemble score)
+        risk_level         – "Low" / "Medium" / "High" / "Very High": band of
+                             the score within the out-of-fold training score
+                             distribution (model_metadata.json -> risk_bands)
+        retention_flag     – bool, churn_probability >= decision_threshold
+                             (the cost-optimal action cutoff)
+        decision_threshold – float, the cutoff used for retention_flag
+        risk_factors       – list[str] SHAP attributions (associations, not causes)
+        risk_source        – "shap" or "manual"
+        model_what_if      – list[dict] re-scores with one field changed
+                             (model what-if, not causal)
+        customer_summary   – str
     """
-    models, scaler, _ = _load_artifacts()
-    if scaler is None:
-        raise RuntimeError("Scaler failed to load from artifacts")
-    features = _encode_customer(customer_data)
-    features_scaled = pd.DataFrame(
-        scaler.transform(features), columns=features.columns
-    )
+    proba, features, features_scaled = _score(customer_data)
 
-    # Soft voting: weighted average of the components' P(churn)
-    weights = get_ensemble_weights()
-    proba = float(sum(
-        weights[name] * m.predict_proba(features_scaled)[0][1]
-        for name, m in models.items()
-    ))
-
-    # Risk level — bands are relative to the trained decision threshold
-    # (model_metadata.json -> decision_threshold; CHURN_THRESHOLD overrides).
+    # Two separate outputs: the relative band (OOF score quantiles) and the
+    # binary decision at the trained threshold (CHURN_THRESHOLD overrides).
     threshold = get_decision_threshold()
-    if proba < threshold * 0.5:
-        risk = "Low"
-    elif proba < threshold:
-        risk = "Medium"
-    elif proba < threshold * 1.5:
-        risk = "High"
-    else:
-        risk = "Very High"
+    risk = risk_level_for(proba, threshold, get_risk_bands())
+    retention_flag = bool(proba >= threshold)
 
     # Detect key risk factors using SHAP (model-based),
     # with fallback to manual rules if SHAP fails.
@@ -293,15 +373,18 @@ def predict_churn(customer_data: dict) -> dict:
         logger.warning("SHAP failed, using manual fallback: %s", exc)
 
     logger.info(
-        "Prediction complete: probability=%.4f, risk=%s, source=%s",
-        proba, risk, risk_source,
+        "Prediction complete: probability=%.4f, risk=%s, flag=%s, source=%s",
+        proba, risk, retention_flag, risk_source,
     )
 
     return {
         "churn_probability": round(float(proba), 4),
         "risk_level": risk,
+        "retention_flag": retention_flag,
+        "decision_threshold": round(float(threshold), 4),
         "risk_factors": risk_factors,
         "risk_source": risk_source,
+        "model_what_if": model_what_if(customer_data, proba),
         "customer_summary": _build_customer_summary(customer_data),
     }
 

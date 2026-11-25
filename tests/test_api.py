@@ -94,11 +94,22 @@ class TestPredictEndpoint:
     def test_response_has_required_fields(self, client, high_risk_customer):
         data = client.post("/predict", json=high_risk_customer).json()
         required = [
-            "churn_probability", "risk_level",
-            "risk_factors", "risk_source", "customer_summary",
+            "churn_probability", "risk_level", "retention_flag", "decision_threshold",
+            "risk_factors", "risk_source", "model_what_if", "customer_summary",
         ]
         for field in required:
             assert field in data, f"Missing field: {field}"
+
+    def test_retention_flag_uses_decision_threshold(self, client, high_risk_customer):
+        data = client.post("/predict", json=high_risk_customer).json()
+        assert data["retention_flag"] == (data["churn_probability"] >= data["decision_threshold"])
+
+    def test_what_if_is_labelled_not_causal(self, client, high_risk_customer):
+        data = client.post("/predict", json=high_risk_customer).json()
+        assert data["model_what_if"], "expected contract what-if scenarios"
+        for scenario in data["model_what_if"]:
+            assert scenario["label"] == "model what-if (not causal)"
+            assert scenario["field"] == "Contract"
 
     def test_churn_probability_range(self, client, high_risk_customer):
         data = client.post("/predict", json=high_risk_customer).json()

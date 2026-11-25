@@ -39,6 +39,7 @@ from src.evaluate import (
     find_optimal_threshold,
     l1_feature_selection_report,
 )
+from src.risk_bands import compute_risk_bands
 
 # catboost 1.2.8 predates scikit-learn's __sklearn_tags__ API (sklearn >= 1.6),
 # so is_classifier(CatBoostClassifier()) fails with AttributeError. This is
@@ -335,13 +336,16 @@ def save_artifacts(
     per_model_gaps: dict | None = None,
     output_dir: Path = MODELS_DIR,
     decision_threshold: float | None = None,
+    risk_bands: dict | None = None,
 ) -> None:
     """Save ensemble component models, scaler, and metadata to disk.
 
     ``decision_threshold`` is the serving cutoff (chosen on out-of-fold
     training predictions); app/churn_service.py reads it from
     ``model_metadata.json`` so the deployed cutoff always matches the
-    artifacts it was tuned for.
+    artifacts it was tuned for. ``risk_bands`` holds the out-of-fold score
+    quantile cutoffs that serving uses for ``risk_level``
+    (see src/risk_bands.py).
     """
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -375,6 +379,7 @@ def save_artifacts(
         "cv_roc_auc_mean": float(cv_scores.mean()),
         "cv_roc_auc_std": float(cv_scores.std()),
         "decision_threshold": decision_threshold,
+        "risk_bands": risk_bands or {},
         "threshold_analysis": threshold_analysis or {},
         "regularization": regularization or {},
         "l1_feature_selection": l1_feature_selection or {},
@@ -459,6 +464,15 @@ def run_training_pipeline() -> None:
         "(OOF precision=%.4f, recall=%.4f, cost/customer=%.4f)",
         cost_fn, cost_fp, decision_threshold,
         oof_selection["precision"], oof_selection["recall"], oof_selection["cost_per_customer"],
+    )
+
+    # Risk bands: relative score bands from the same OOF predictions. They
+    # are descriptive (rank of the score); the retention decision stays at
+    # decision_threshold.
+    risk_bands = compute_risk_bands(oof_proba, y_train)
+    logger.info(
+        "Risk band cutoffs (OOF quantiles %s): %s",
+        risk_bands["quantiles"], ", ".join(f"{c:.3f}" for c in risk_bands["cutoffs"]),
     )
 
     # 7. Ensemble evaluation on the held-out test set, at the fixed threshold
@@ -550,6 +564,7 @@ def run_training_pipeline() -> None:
         calibration_report=calibration_report, threshold_analysis=threshold_analysis,
         regularization=regularization, l1_feature_selection=l1_report,
         per_model_gaps=gap_reports, decision_threshold=decision_threshold,
+        risk_bands=risk_bands,
     )
 
     logger.info("=" * 70)

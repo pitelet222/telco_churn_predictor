@@ -241,3 +241,10 @@ class TestPipelineThresholdNotTunedOnTest:
         assert "cost_per_customer" in analysis["test"]["ci"]
         ensemble_metrics = captured["args"][2]
         assert ensemble_metrics["test_recall"] == analysis["test"]["recall"]
+
+        # Risk bands come from the same train-only OOF scores (never test).
+        bands = kw["risk_bands"]
+        assert bands["n_oof"] == n_train
+        assert bands["labels"] == ["Low", "Medium", "High", "Very High"]
+        assert bands["cutoffs"] == sorted(bands["cutoffs"])
+        assert sum(v["share"] for v in bands["oof_band_summary"].values()) == pytest.approx(1.0)

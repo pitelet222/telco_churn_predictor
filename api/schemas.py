@@ -81,15 +81,41 @@ class CustomerInput(BaseModel):
 
 # ── Response Models ─────────────────────────────────────────────────────────
 
+class WhatIfScenario(BaseModel):
+    """The model's re-score with one field changed — not a causal effect."""
+
+    field: str
+    from_value: str
+    to_value: str
+    churn_probability: float = Field(..., ge=0, le=1)
+    delta_pp: float = Field(..., description="Re-score minus current score, percentage points")
+    label: Literal["model what-if (not causal)"]
+
+
 class PredictionResponse(BaseModel):
     """Returned by POST /predict."""
 
     churn_probability: float = Field(
         ..., ge=0, le=1, description="Probability of churn (0-1)",
     )
-    risk_level: Literal["Low", "Medium", "High", "Very High"]
+    risk_level: Literal["Low", "Medium", "High", "Very High"] = Field(
+        ...,
+        description=(
+            "Relative band of the score among out-of-fold training scores "
+            "(defaults: Very High = top 10%, High = next 15%, Medium = next 25%, "
+            "Low = bottom 50%). Use retention_flag for the action decision."
+        ),
+    )
+    retention_flag: bool = Field(
+        ..., description="True when churn_probability >= decision_threshold (cost-optimal cutoff)",
+    )
+    decision_threshold: float = Field(..., gt=0, lt=1)
     risk_factors: list[str]
     risk_source: Literal["shap", "manual"]
+    model_what_if: list[WhatIfScenario] = Field(
+        default_factory=list,
+        description="Model re-scores with one field changed (associations, not causal effects)",
+    )
     customer_summary: str
 
 
