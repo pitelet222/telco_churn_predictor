@@ -4,17 +4,22 @@ Loads the trained ensemble model + scaler and exposes a predict function
 that returns churn probability and risk level for a single customer.
 """
 
-import os
+from __future__ import annotations
+
 import json
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
 import joblib
 import numpy as np
 import pandas as pd
-import shap
-from pathlib import Path
-from typing import Any
 
 from config import settings
 from log_config import get_logger
+from src.data_preprocessing import FEATURE_COLUMNS, transform_record  # noqa: F401 (re-exported)
+
+if TYPE_CHECKING:
+    import shap
 
 logger = get_logger(__name__)
 
@@ -22,24 +27,33 @@ logger = get_logger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
 MODELS_DIR = settings.MODELS_DIR
 
-# ── Feature schema (must match training order) ──────────────────────────────
-FEATURE_COLUMNS = [
-    "gender", "SeniorCitizen", "Partner", "Dependents", "tenure",
-    "PhoneService", "PaperlessBilling", "MonthlyCharges", "TotalCharges",
-    "MultipleLines_no phone service", "MultipleLines_yes",
-    "OnlineSecurity_no internet service", "OnlineSecurity_yes",
-    "OnlineBackup_no internet service", "OnlineBackup_yes",
-    "DeviceProtection_no internet service", "DeviceProtection_yes",
-    "TechSupport_no internet service", "TechSupport_yes",
-    "StreamingTV_no internet service", "StreamingTV_yes",
-    "StreamingMovies_no internet service", "StreamingMovies_yes",
-    "InternetService_fiber optic", "InternetService_no",
-    "Contract_one year", "Contract_two year",
-    "PaymentMethod_credit card (automatic)",
-    "PaymentMethod_electronic check", "PaymentMethod_mailed check",
-    "AvgMonthlyCharges", "TenureGroup_1-2yr", "TenureGroup_2-4yr",
-    "TenureGroup_4-6yr", "TotalServices",
-]
+# ── Feature schema ──────────────────────────────────────────────────────────
+# FEATURE_COLUMNS is defined once in src.data_preprocessing (shared with the
+# training pipeline) and re-exported here.
+
+# Values used for any field a caller omits (the API schema requires all of
+# them; the Streamlit chatbot may send partial profiles).
+DEFAULT_CUSTOMER: dict[str, Any] = {
+    "gender": "Male",
+    "SeniorCitizen": "No",
+    "Partner": "No",
+    "Dependents": "No",
+    "tenure": 0,
+    "PhoneService": "Yes",
+    "MultipleLines": "No",
+    "InternetService": "DSL",
+    "OnlineSecurity": "No",
+    "OnlineBackup": "No",
+    "DeviceProtection": "No",
+    "TechSupport": "No",
+    "StreamingTV": "No",
+    "StreamingMovies": "No",
+    "Contract": "Month-to-month",
+    "PaymentMethod": "Electronic check",
+    "PaperlessBilling": "No",
+    "MonthlyCharges": 0.0,
+    "TotalCharges": 0.0,
+}
 
 # ── Human-readable input fields (what the chatbot collects) ─────────────────
 CUSTOMER_FIELDS = {
@@ -100,6 +114,11 @@ def _get_explainer() -> shap.TreeExplainer:
     """
     global _explainer
     if _explainer is None:
+        # Imported lazily: shap ships a native extension that some hosts
+        # block (e.g. Windows Application Control). Prediction must keep
+        # working there; predict_churn falls back to manual risk factors.
+        import shap
+
         logger.info("Initialising SHAP TreeExplainer...")
         models, _, _ = _load_artifacts()
         _explainer = shap.TreeExplainer(models["gb"])
@@ -107,87 +126,18 @@ def _get_explainer() -> shap.TreeExplainer:
     return _explainer
 
 
-# ── Feature engineering (mirrors notebook preprocessing) ────────────────────
+# ── Feature encoding (shared with training) ─────────────────────────────────
 def _encode_customer(raw: dict) -> pd.DataFrame:
     """
-    Convert human-readable customer dict → model-ready feature vector.
-    Applies the same one-hot encoding and derived features used during training.
+    Convert a human-readable customer dict into the model feature vector.
+
+    Missing fields are filled from DEFAULT_CUSTOMER, then the record goes
+    through src.data_preprocessing.transform_record, the same transform that
+    builds the training data, so there is no separate serving encoder to
+    drift from training.
     """
-    row = {}
-
-    # Binary mappings
-    yes_no = lambda v: 1 if str(v).lower() == "yes" else 0
-    row["gender"]           = 1 if raw.get("gender", "Male") == "Male" else 0
-    row["SeniorCitizen"]    = yes_no(raw.get("SeniorCitizen", "No"))
-    row["Partner"]          = yes_no(raw.get("Partner", "No"))
-    row["Dependents"]       = yes_no(raw.get("Dependents", "No"))
-    row["tenure"]           = float(raw.get("tenure", 0))
-    row["PhoneService"]     = yes_no(raw.get("PhoneService", "Yes"))
-    row["PaperlessBilling"] = yes_no(raw.get("PaperlessBilling", "No"))
-    row["MonthlyCharges"]   = float(raw.get("MonthlyCharges", 0))
-    row["TotalCharges"]     = float(raw.get("TotalCharges", 0))
-
-    # One-hot: MultipleLines
-    ml = raw.get("MultipleLines", "No")
-    row["MultipleLines_no phone service"] = 1 if ml == "No phone service" else 0
-    row["MultipleLines_yes"]              = 1 if ml == "Yes" else 0
-
-    # One-hot: Internet-dependent services
-    inet = raw.get("InternetService", "DSL")
-    no_inet = (inet == "No")
-
-    for svc, col_prefix in [
-        ("OnlineSecurity",  "OnlineSecurity"),
-        ("OnlineBackup",    "OnlineBackup"),
-        ("DeviceProtection","DeviceProtection"),
-        ("TechSupport",     "TechSupport"),
-        ("StreamingTV",     "StreamingTV"),
-        ("StreamingMovies", "StreamingMovies"),
-    ]:
-        val = raw.get(svc, "No")
-        row[f"{col_prefix}_no internet service"] = 1 if no_inet or val == "No internet service" else 0
-        row[f"{col_prefix}_yes"]                 = 1 if (not no_inet and val == "Yes") else 0
-
-    # One-hot: InternetService
-    row["InternetService_fiber optic"] = 1 if inet == "Fiber optic" else 0
-    row["InternetService_no"]          = 1 if inet == "No" else 0
-
-    # One-hot: Contract
-    contract = raw.get("Contract", "Month-to-month")
-    row["Contract_one year"] = 1 if contract == "One year" else 0
-    row["Contract_two year"] = 1 if contract == "Two year" else 0
-
-    # One-hot: PaymentMethod
-    pm = raw.get("PaymentMethod", "Electronic check")
-    row["PaymentMethod_credit card (automatic)"] = 1 if pm == "Credit card (automatic)" else 0
-    row["PaymentMethod_electronic check"]        = 1 if pm == "Electronic check" else 0
-    row["PaymentMethod_mailed check"]            = 1 if pm == "Mailed check" else 0
-
-    # Derived features (same logic as 02_data_cleaning notebook)
-    tenure = max(row["tenure"], 1)
-    row["AvgMonthlyCharges"] = row["TotalCharges"] / tenure
-
-    # TenureGroup buckets
-    row["TenureGroup_1-2yr"] = 1 if 12 <= tenure < 24 else 0
-    row["TenureGroup_2-4yr"] = 1 if 24 <= tenure < 48 else 0
-    row["TenureGroup_4-6yr"] = 1 if 48 <= tenure      else 0
-
-    # TotalServices = count of active services
-    service_flags = [
-        row["PhoneService"],
-        row["MultipleLines_yes"],
-        row["OnlineSecurity_yes"],
-        row["OnlineBackup_yes"],
-        row["DeviceProtection_yes"],
-        row["TechSupport_yes"],
-        row["StreamingTV_yes"],
-        row["StreamingMovies_yes"],
-    ]
-    row["TotalServices"] = sum(service_flags)
-
-    # Build DataFrame in exact training column order
-    df = pd.DataFrame([row], columns=FEATURE_COLUMNS)
-    return df
+    record = {**DEFAULT_CUSTOMER, **{k: v for k, v in raw.items() if v is not None}}
+    return transform_record(record)
 
 
 # ── Public API ──────────────────────────────────────────────────────────────
@@ -208,7 +158,7 @@ def predict_churn(customer_data: dict) -> dict:
         risk_factors       – list[str] key drivers for this customer
         recommendation     – str short retention suggestion
     """
-    models, scaler, metadata = _load_artifacts()
+    models, scaler, _ = _load_artifacts()
     if scaler is None:
         raise RuntimeError("Scaler failed to load from artifacts")
     features = _encode_customer(customer_data)
@@ -240,7 +190,7 @@ def predict_churn(customer_data: dict) -> dict:
         risk_factors = _detect_risk_factors_shap(features_scaled.values, features)
         risk_source = "shap"
         logger.debug("SHAP risk factors computed (%d factors)", len(risk_factors))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - any SHAP failure falls back to manual rules
         risk_factors = _detect_risk_factors(customer_data, proba)
         risk_source = "manual"
         logger.warning("SHAP failed, using manual fallback: %s", exc)

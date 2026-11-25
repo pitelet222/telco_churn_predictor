@@ -15,17 +15,16 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from config import settings
 from app.churn_service import (
     FEATURE_COLUMNS,
-    _encode_customer,
-    _detect_risk_factors,
     _build_customer_summary,
+    _detect_risk_factors,
+    _encode_customer,
     _format_shap_factor,
-    predict_churn,
     get_model_metadata,
+    predict_churn,
 )
-
+from config import settings
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  ENCODING TESTS
@@ -102,7 +101,7 @@ class TestEncodeCustomer:
         assert echeck["PaymentMethod_credit card (automatic)"].iloc[0] == 0
 
     def test_avg_monthly_charges_calculation(self):
-        """AvgMonthlyCharges = TotalCharges / max(tenure, 1)."""
+        """AvgMonthlyCharges = TotalCharges / tenure (tenure 0 treated as 1)."""
         result = _encode_customer({
             "tenure": 10,
             "TotalCharges": 500.0,
@@ -119,36 +118,40 @@ class TestEncodeCustomer:
 
     def test_tenure_group_buckets(self):
         """Tenure group one-hot encoding for different tenure values."""
-        # 0-12 months: all groups = 0
+        # (0, 12] months (and 0): all groups = 0
         short = _encode_customer({"tenure": 6})
         assert short["TenureGroup_1-2yr"].iloc[0] == 0
         assert short["TenureGroup_2-4yr"].iloc[0] == 0
         assert short["TenureGroup_4-6yr"].iloc[0] == 0
 
-        # 12-24 months: 1-2yr = 1
+        # (12, 24] months: 1-2yr = 1
         mid1 = _encode_customer({"tenure": 18})
         assert mid1["TenureGroup_1-2yr"].iloc[0] == 1
         assert mid1["TenureGroup_2-4yr"].iloc[0] == 0
 
-        # 24-48 months: 2-4yr = 1
+        # (24, 48] months: 2-4yr = 1
         mid2 = _encode_customer({"tenure": 36})
         assert mid2["TenureGroup_2-4yr"].iloc[0] == 1
         assert mid2["TenureGroup_4-6yr"].iloc[0] == 0
 
-        # 48+ months: 4-6yr = 1
+        # > 48 months: 4-6yr = 1
         long = _encode_customer({"tenure": 60})
         assert long["TenureGroup_4-6yr"].iloc[0] == 1
 
     def test_total_services_count(self, high_risk_customer):
-        """TotalServices should count active yes-services."""
-        # high_risk_customer has PhoneService=Yes only (no other _yes columns)
+        """TotalServices counts the 7 add-on '_yes' services, not PhoneService.
+
+        This is the training definition (the processed CSV); counting
+        PhoneService was a train/serve skew bug.
+        """
+        # high_risk_customer has PhoneService=Yes but no add-on services
         result = _encode_customer(high_risk_customer)
-        assert result["TotalServices"].iloc[0] == 1  # Only PhoneService
+        assert result["TotalServices"].iloc[0] == 0
 
     def test_total_services_many(self, low_risk_customer):
-        """Low-risk customer with many services should have a higher count."""
+        """Low-risk customer has all 7 add-on services (MultipleLines + 6 internet)."""
         result = _encode_customer(low_risk_customer)
-        assert result["TotalServices"].iloc[0] >= 5
+        assert result["TotalServices"].iloc[0] == 7
 
     def test_no_internet_sets_service_columns(self):
         """When InternetService='No', all internet-dependent services → 'no internet service'."""

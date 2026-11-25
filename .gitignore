@@ -4,3 +4,10 @@ __pycache__/
 .ipynb_checkpoints/
 logs/
 *.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+mlruns/
+mlflow.db
+*.db

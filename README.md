@@ -106,8 +106,8 @@ telco-churn-prediction/
 │   └── 04_modeling.ipynb             # Model training, evaluation & selection
 │
 ├── src/                          # Source modules
-│   ├── data_preprocessing.py
-│   ├── features.py
+│   ├── data_preprocessing.py     # Shared raw -> feature transform (training + API)
+│   ├── prepare.py                # python -m src.prepare: raw CSV -> processed CSV
 │   ├── train.py
 │   └── evaluate.py
 │
@@ -140,7 +140,13 @@ telco-churn-prediction/
 
 ## Data Pipeline
 
-### 1. Data Cleaning (`02_data_cleaning.ipynb`)
+Rebuild the processed dataset from the raw CSV with `python -m src.prepare`.
+The transform lives in `src/data_preprocessing.py` and is the same function the
+API uses to encode each request, so training and serving features cannot drift.
+`tests/test_data_preprocessing.py` checks that it reproduces
+`data/processed/telco_churn_cleaned.csv` for every raw row.
+
+### 1. Data Cleaning (`02_data_cleaning.ipynb`, now `src/prepare.py`)
 - Converted `TotalCharges` from string to numeric
 - Handled 11 missing values (new customers with `tenure=0` → filled with 0)
 - Removed duplicate rows
@@ -158,8 +164,8 @@ telco-churn-prediction/
 | Feature | Formula | Purpose |
 |---|---|---|
 | `AvgMonthlyCharges` | TotalCharges / tenure | Average spending behavior |
-| `TenureGroup` | Binned into 0-1yr, 1-2yr, 2-4yr, 4-6yr | Capture non-linear tenure effects |
-| `TotalServices` | Count of active service subscriptions | Customer engagement indicator |
+| `TenureGroup` | Right-closed bins (0,12], (12,24], (24,48], (48,72] → 0-1yr (incl. tenure 0), 1-2yr, 2-4yr, 4-6yr | Capture non-linear tenure effects |
+| `TotalServices` | Count of the 7 add-on services (MultipleLines + 6 internet add-ons; PhoneService not counted) | Customer engagement indicator |
 
 ### 4. Final Dataset
 - **35 numerical features** (all encoded + engineered)
