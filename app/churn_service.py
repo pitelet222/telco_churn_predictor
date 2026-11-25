@@ -443,8 +443,13 @@ def _format_shap_factor(feature: str, shap_value: float, feat_value: float) -> s
     """
     label = _FEATURE_LABELS.get(feature, feature)
     pp = abs(shap_value) * 100
+    # Worded as an attribution of the model's score (vs. the background
+    # average), not as an effect of changing the feature for this customer.
     direction = "increases" if shap_value > 0 else "decreases"
-    effect = f"{direction} churn probability by {pp:.1f} percentage points"
+    effect = (
+        f"{direction} the model's churn score by {pp:.1f} percentage points "
+        "vs. the average customer"
+    )
 
     # For binary features interpret the 0/1 value
     if feat_value in (0.0, 1.0) and feature not in (

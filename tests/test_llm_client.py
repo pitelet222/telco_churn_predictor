@@ -14,7 +14,7 @@ CHURN_RESULT = {
     "risk_level": "Very High",
     "retention_flag": True,
     "decision_threshold": 0.17,
-    "risk_factors": ["Two-year contract: No — increases churn probability by 9.1 percentage points"],
+    "risk_factors": ["Two-year contract: No — increases the model's churn score by 9.1 percentage points vs. the average customer"],
     "risk_source": "shap",
     "model_what_if": [
         {"field": "Contract", "from_value": "Month-to-month", "to_value": "Two year",

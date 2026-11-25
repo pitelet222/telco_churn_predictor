@@ -466,6 +466,13 @@ class TestFormatShapFactor:
         assert "12.3 percentage points" in result
         assert "%" not in result
 
+    def test_worded_as_model_attribution(self):
+        """Factors describe the model's score, not a causal effect on churn."""
+        result = _format_shap_factor("tenure", 0.123, 12.0)
+        assert "model's churn score" in result
+        assert "vs. the average customer" in result
+        assert "churn probability by" not in result
+
     def test_uses_human_label(self):
         """Should use the human-readable label, not the technical column name."""
         result = _format_shap_factor("InternetService_fiber optic", 0.1, 1.0)
