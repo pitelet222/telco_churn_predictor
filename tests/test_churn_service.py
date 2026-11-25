@@ -21,10 +21,10 @@ from app.churn_service import (
     _detect_risk_factors,
     _encode_customer,
     _format_shap_factor,
+    get_decision_threshold,
     get_model_metadata,
     predict_churn,
 )
-from config import settings
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  ENCODING TESTS
@@ -262,9 +262,9 @@ class TestPredictChurn:
 class TestRiskLevels:
     """Verify that churn probabilities map to the correct risk levels.
 
-    Boundaries are relative to settings.CHURN_THRESHOLD (mirroring
-    app/churn_service.py: predict_churn), so this stays correct regardless
-    of where CHURN_THRESHOLD is tuned.
+    Boundaries are relative to the serving decision threshold
+    (get_decision_threshold(): model_metadata.json -> decision_threshold,
+    or the CHURN_THRESHOLD override), mirroring predict_churn.
     """
 
     @pytest.mark.parametrize("proba_factor,expected_level", [
@@ -274,8 +274,8 @@ class TestRiskLevels:
         (1.75, "Very High"),  # >= threshold * 1.5
     ])
     def test_risk_level_boundaries(self, proba_factor, expected_level):
-        """Each probability (relative to CHURN_THRESHOLD) maps to the correct risk level."""
-        threshold = settings.CHURN_THRESHOLD
+        """Each probability (relative to the decision threshold) maps to the correct risk level."""
+        threshold = get_decision_threshold()
         proba = threshold * proba_factor
 
         if proba < threshold * 0.5:

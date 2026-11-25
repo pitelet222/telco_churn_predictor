@@ -106,6 +106,68 @@ def _load_artifacts():
     return _models, _scaler, _metadata
 
 
+# ── Decision threshold ──────────────────────────────────────────────────────
+_threshold_cache: tuple[float | None, float] | None = None  # (override, resolved)
+
+
+def resolve_decision_threshold(metadata: dict[str, Any] | None, override: float | None) -> float:
+    """Return the serving cutoff: the trained value, unless explicitly overridden.
+
+    ``metadata["decision_threshold"]`` is written by src/train.py (cost-optimal
+    on out-of-fold training predictions). ``override`` is
+    ``settings.CHURN_THRESHOLD``; when set it wins, and a warning is logged if
+    it differs from the trained value. Metadata written before
+    ``decision_threshold`` existed falls back to
+    ``threshold_analysis["threshold"]`` with a warning (that value was tuned
+    on the test set; retrain to replace it).
+    """
+    metadata = metadata or {}
+    trained = metadata.get("decision_threshold")
+    if trained is None:
+        legacy = (metadata.get("threshold_analysis") or {}).get("threshold")
+        if legacy is not None:
+            logger.warning(
+                "model_metadata.json has no decision_threshold; using legacy "
+                "threshold_analysis.threshold=%.4f. Retrain (python -m src.train) "
+                "to get an out-of-fold threshold.", legacy,
+            )
+            trained = legacy
+
+    if override is not None:
+        if trained is None:
+            logger.warning(
+                "CHURN_THRESHOLD=%.4f is set and the model metadata has no "
+                "decision_threshold; using the override.", override,
+            )
+        elif not np.isclose(override, trained):
+            logger.warning(
+                "CHURN_THRESHOLD=%.4f overrides the trained decision_threshold=%.4f "
+                "from model_metadata.json.", override, trained,
+            )
+        return float(override)
+
+    if trained is None:
+        raise RuntimeError(
+            "No decision threshold: model_metadata.json lacks decision_threshold. "
+            "Retrain with `python -m src.train` or set CHURN_THRESHOLD."
+        )
+    return float(trained)
+
+
+def get_decision_threshold() -> float:
+    """Serving decision threshold (metadata, or the CHURN_THRESHOLD override).
+
+    Resolved once per override value so the mismatch warning is logged once,
+    not on every prediction.
+    """
+    global _threshold_cache
+    override = settings.CHURN_THRESHOLD
+    if _threshold_cache is None or _threshold_cache[0] != override:
+        _, _, metadata = _load_artifacts()
+        _threshold_cache = (override, resolve_decision_threshold(metadata, override))
+    return _threshold_cache[1]
+
+
 def _get_explainer() -> shap.TreeExplainer:
     """Load SHAP TreeExplainer for model explanations (cached).
 
@@ -173,8 +235,9 @@ def predict_churn(customer_data: dict) -> dict:
     ])
     proba = float(probas.mean())
 
-    # Risk level — uses configurable threshold for the Low/Medium boundary
-    threshold = settings.CHURN_THRESHOLD
+    # Risk level — bands are relative to the trained decision threshold
+    # (model_metadata.json -> decision_threshold; CHURN_THRESHOLD overrides).
+    threshold = get_decision_threshold()
     if proba < threshold * 0.5:
         risk = "Low"
     elif proba < threshold:

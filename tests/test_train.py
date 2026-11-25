@@ -9,9 +9,18 @@ Covers:
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.datasets import make_classification
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.tree import DecisionTreeClassifier
 
-from src.train import load_data, split_and_scale
-
+import src.train as train_mod
+from src.train import (
+    load_data,
+    oof_ensemble_proba,
+    select_decision_threshold,
+    split_and_scale,
+)
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  LOAD DATA TESTS
@@ -129,3 +138,106 @@ class TestSplitAndScale:
         _, _, _, _, scaler = split_result
         assert hasattr(scaler, "mean_"), "Scaler is not fitted"
         assert hasattr(scaler, "scale_"), "Scaler is not fitted"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  OUT-OF-FOLD THRESHOLD SELECTION TESTS (small synthetic data)
+# ═══════════════════════════════════════════════════════════════════════════
+
+_CHEAP_CONFIGS = {
+    "lr": (LogisticRegression, {"max_iter": 500, "random_state": 0}),
+    "tree": (DecisionTreeClassifier, {"max_depth": 3, "random_state": 0}),
+}
+
+
+@pytest.fixture(scope="module")
+def synthetic_xy():
+    X, y = make_classification(
+        n_samples=300, n_features=6, n_informative=4, weights=[0.73], random_state=1,
+    )
+    return pd.DataFrame(X, columns=[f"f{i}" for i in range(6)]), pd.Series(y)
+
+
+class TestOofEnsembleProba:
+    def test_shape_and_range(self, synthetic_xy):
+        X, y = synthetic_xy
+        p = oof_ensemble_proba(X, y, ["lr", "tree"], n_splits=5, random_state=0,
+                               model_configs=_CHEAP_CONFIGS)
+        assert p.shape == (len(X),)
+        assert ((p >= 0) & (p <= 1)).all()
+
+    def test_equals_average_of_component_cross_val_predict(self, synthetic_xy):
+        X, y = synthetic_xy
+        cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=0)
+        expected = np.mean([
+            cross_val_predict(cls(**params), X, y, cv=cv, method="predict_proba")[:, 1]
+            for cls, params in _CHEAP_CONFIGS.values()
+        ], axis=0)
+        p = oof_ensemble_proba(X, y, ["lr", "tree"], n_splits=5, random_state=0,
+                               model_configs=_CHEAP_CONFIGS)
+        np.testing.assert_allclose(p, expected)
+
+    def test_differs_from_in_sample_predictions(self, synthetic_xy):
+        """OOF scores must not be the optimistic in-sample fit."""
+        X, y = synthetic_xy
+        tree = DecisionTreeClassifier(max_depth=3, random_state=0).fit(X, y)
+        oof = oof_ensemble_proba(X, y, ["tree"], n_splits=5, random_state=0,
+                                 model_configs=_CHEAP_CONFIGS)
+        assert not np.allclose(oof, tree.predict_proba(X)[:, 1])
+
+
+class TestSelectDecisionThreshold:
+    def test_returns_cost_optimal_threshold(self, synthetic_xy):
+        X, y = synthetic_xy
+        p = oof_ensemble_proba(X, y, ["lr"], n_splits=5, random_state=0,
+                               model_configs=_CHEAP_CONFIGS)
+        res = select_decision_threshold(y, p, cost_fn=5.0, cost_fp=1.0)
+        assert 0 < res["threshold"] < 1
+        assert res["cost_per_customer"] == pytest.approx(res["total_cost"] / len(y))
+        y_arr = y.to_numpy()
+        for t in np.linspace(0.01, 0.99, 99):
+            pred = p >= t
+            cost = 5.0 * np.sum(~pred & (y_arr == 1)) + 1.0 * np.sum(pred & (y_arr == 0))
+            assert cost >= res["total_cost"]
+
+
+class TestPipelineThresholdNotTunedOnTest:
+    """run_training_pipeline picks the threshold on train OOF, then scores test once."""
+
+    def test_threshold_selected_on_train_only(self, synthetic_xy, monkeypatch):
+        X, y = synthetic_xy
+        monkeypatch.setattr(train_mod, "load_data", lambda: (X, y))
+        for name in list(train_mod.MODEL_CONFIGS):
+            key = "tree" if name in ("Gradient Boosting", "CatBoost") else "lr"
+            monkeypatch.setitem(train_mod.MODEL_CONFIGS, name, _CHEAP_CONFIGS[key])
+
+        seen_lengths = []
+        real_find = train_mod.find_optimal_threshold
+
+        def spy_find(y_sel, proba, **kw):
+            seen_lengths.append(len(y_sel))
+            return real_find(y_sel, proba, **kw)
+
+        monkeypatch.setattr(train_mod, "find_optimal_threshold", spy_find)
+
+        captured = {}
+
+        def fake_save(*args, **kwargs):
+            captured["args"], captured["kwargs"] = args, kwargs
+
+        monkeypatch.setattr(train_mod, "save_artifacts", fake_save)
+
+        train_mod.run_training_pipeline()
+
+        n_test = int(np.ceil(len(X) * train_mod.settings.TEST_SIZE))
+        n_train = len(X) - n_test
+        assert seen_lengths == [n_train], "threshold must be tuned on training OOF only"
+
+        kw = captured["kwargs"]
+        analysis = kw["threshold_analysis"]
+        assert kw["decision_threshold"] == analysis["oof_train"]["threshold"]
+        assert analysis["test"]["threshold"] == kw["decision_threshold"]
+        assert analysis["test"]["n"] == n_test
+        assert "cost_per_customer" in analysis["test"]["ci"]
+        ensemble_metrics = captured["args"][2]
+        assert ensemble_metrics["test_recall"] == analysis["test"]["recall"]

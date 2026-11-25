@@ -28,8 +28,8 @@ To change a setting for one run without editing files:
 from pathlib import Path
 from typing import Literal
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
 
 # ── Resolve project root (one level up from this file) ──────────────────────
 _PROJECT_ROOT = Path(__file__).resolve().parent
@@ -66,10 +66,12 @@ class Settings(BaseSettings):
 
     # ── Prediction / SHAP ─────────────────────────────────────────────────
     SHAP_TOP_N: int = 5                        # number of top SHAP factors shown
-    # Cost-optimal cutoff from find_optimal_threshold() (see model_metadata.json
-    # -> threshold_analysis), given COST_FALSE_NEGATIVE/COST_FALSE_POSITIVE below:
-    # recall ~0.89 / precision ~0.46 at 0.17, vs recall ~0.51 at the naive 0.5 cutoff.
-    CHURN_THRESHOLD: float = 0.17              # classification cutoff (lower → more recall)
+    # The decision threshold is learned at training time (cost-optimal on
+    # out-of-fold train predictions) and stored in model_metadata.json ->
+    # decision_threshold; app/churn_service.py reads it from there. Leave
+    # this unset. Setting it forces a different cutoff at serving time and
+    # logs a warning when it differs from the trained value.
+    CHURN_THRESHOLD: float | None = None       # optional override of metadata decision_threshold
 
     # ── Business cost (threshold optimization) ─────────────────────────────
     # A missed churner (false negative) is assumed costlier than an
@@ -96,6 +98,21 @@ class Settings(BaseSettings):
     # ── Logging ────────────────────────────────────────────────────────────
     LOG_LEVEL: str = "INFO"                    # DEBUG, INFO, WARNING, ERROR, CRITICAL
     LOG_DIR: Path = _PROJECT_ROOT / "logs"     # where log files are written
+
+    @field_validator("CHURN_THRESHOLD", mode="before")
+    @classmethod
+    def _blank_threshold_is_unset(cls, value: object) -> object:
+        """Treat CHURN_THRESHOLD= (empty) as "no override"."""
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value
+
+    @field_validator("CHURN_THRESHOLD")
+    @classmethod
+    def _threshold_in_unit_interval(cls, value: float | None) -> float | None:
+        if value is not None and not 0.0 < value < 1.0:
+            raise ValueError("CHURN_THRESHOLD must be strictly between 0 and 1")
+        return value
 
 
 # ── Singleton instance — import this everywhere ────────────────────────────

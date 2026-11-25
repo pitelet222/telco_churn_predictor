@@ -14,6 +14,7 @@ predicted probabilities are consumed directly by the API and the LLM advisor.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -149,9 +150,14 @@ def find_optimal_threshold(
     retaining an existing one, so ``cost_fn`` defaults to the conservative
     low end of that range (5x ``cost_fp``).
 
+    Choose the threshold on data that is *not* used to report final
+    performance (in the training pipeline: out-of-fold predictions on the
+    training set), otherwise the reported precision/recall/cost are
+    optimistically biased.
+
     Parameters
     ----------
-    y_test : true labels
+    y_test : true labels (of the selection set; the name is historical)
     y_proba : predicted probabilities of the positive class
     cost_fn : relative cost of a false negative
     cost_fp : relative cost of a false positive
@@ -179,6 +185,113 @@ def find_optimal_threshold(
 
     assert best is not None
     return best
+
+
+def bootstrap_ci(
+    metric_fn: Callable[[np.ndarray, np.ndarray], float],
+    y_true: pd.Series | np.ndarray,
+    y_score: np.ndarray,
+    n_boot: int = 1000,
+    alpha: float = 0.05,
+    random_state: int = 42,
+) -> dict[str, float]:
+    """Percentile bootstrap confidence interval for ``metric_fn(y_true, y_score)``.
+
+    Rows are resampled with replacement ``n_boot`` times. Resamples that
+    contain a single class are skipped (ROC-AUC / PR-AUC are undefined
+    there), so ``n_boot_used`` can be slightly below ``n_boot`` on tiny sets.
+
+    Returns
+    -------
+    dict with keys: estimate (on the full sample), ci_low, ci_high,
+    ci_level, n_boot_used
+    """
+    y_arr = np.asarray(y_true)
+    s_arr = np.asarray(y_score)
+    if len(y_arr) != len(s_arr):
+        raise ValueError("y_true and y_score must have the same length")
+
+    rng = np.random.default_rng(random_state)
+    n = len(y_arr)
+    stats: list[float] = []
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        y_b = y_arr[idx]
+        if y_b.min() == y_b.max():
+            continue
+        stats.append(float(metric_fn(y_b, s_arr[idx])))
+
+    if not stats:
+        raise ValueError("every bootstrap resample contained a single class")
+
+    lo, hi = np.quantile(stats, [alpha / 2, 1 - alpha / 2])
+    return {
+        "estimate": float(metric_fn(y_arr, s_arr)),
+        "ci_low": float(lo),
+        "ci_high": float(hi),
+        "ci_level": 1 - alpha,
+        "n_boot_used": len(stats),
+    }
+
+
+def evaluate_at_threshold(
+    y_true: pd.Series | np.ndarray,
+    y_proba: np.ndarray,
+    threshold: float,
+    cost_fn: float = 5.0,
+    cost_fp: float = 1.0,
+    n_boot: int = 1000,
+    random_state: int = 42,
+) -> dict[str, Any]:
+    """Score probabilities at a *fixed*, previously chosen threshold.
+
+    Intended for the held-out test set: the threshold must have been
+    selected elsewhere (out-of-fold training predictions), so these numbers
+    are an unbiased estimate of deployed performance. Cost is reported both
+    as a total and per customer (``cost_per_customer``, comparable across
+    set sizes), each with a percentile bootstrap CI.
+
+    Returns
+    -------
+    dict with keys: threshold, n, accuracy, precision, recall, f1,
+    total_cost, cost_per_customer, tn, fp, fn, tp and ``ci`` (bootstrap
+    CIs for cost_per_customer, precision, recall, roc_auc and pr_auc)
+    """
+    y_arr = np.asarray(y_true)
+    p_arr = np.asarray(y_proba)
+    y_pred = (p_arr >= threshold).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_arr, y_pred, labels=[0, 1]).ravel()
+    total_cost = cost_fn * fn + cost_fp * fp
+
+    def _cost_per_customer(y: np.ndarray, p: np.ndarray) -> float:
+        pred = p >= threshold
+        return float((cost_fn * np.sum(~pred & (y == 1)) + cost_fp * np.sum(pred & (y == 0))) / len(y))
+
+    def _precision(y: np.ndarray, p: np.ndarray) -> float:
+        return float(precision_score(y, (p >= threshold).astype(int), zero_division=0))
+
+    def _recall(y: np.ndarray, p: np.ndarray) -> float:
+        return float(recall_score(y, (p >= threshold).astype(int), zero_division=0))
+
+    boot = {"n_boot": n_boot, "random_state": random_state}
+    return {
+        "threshold": float(threshold),
+        "n": len(y_arr),
+        "accuracy": float(accuracy_score(y_arr, y_pred)),
+        "precision": float(precision_score(y_arr, y_pred, zero_division=0)),
+        "recall": float(recall_score(y_arr, y_pred, zero_division=0)),
+        "f1": float(f1_score(y_arr, y_pred, zero_division=0)),
+        "total_cost": float(total_cost),
+        "cost_per_customer": float(total_cost / len(y_arr)),
+        "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
+        "ci": {
+            "cost_per_customer": bootstrap_ci(_cost_per_customer, y_arr, p_arr, **boot),
+            "precision": bootstrap_ci(_precision, y_arr, p_arr, **boot),
+            "recall": bootstrap_ci(_recall, y_arr, p_arr, **boot),
+            "roc_auc": bootstrap_ci(roc_auc_score, y_arr, p_arr, **boot),
+            "pr_auc": bootstrap_ci(average_precision_score, y_arr, p_arr, **boot),
+        },
+    }
 
 
 # ── Bias-variance / regularization diagnostics ──────────────────────────────

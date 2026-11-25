@@ -11,22 +11,24 @@ Covers:
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.linear_model import LogisticRegression
 from sklearn.datasets import make_classification
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
 
 from src.evaluate import (
-    evaluate_model,
-    get_confusion_matrix,
-    get_classification_report,
-    get_roc_curve,
-    get_pr_curve,
-    get_calibration_curve,
-    find_optimal_threshold,
+    bootstrap_ci,
     compare_models,
     compute_overfitting_gap,
+    evaluate_at_threshold,
+    evaluate_model,
+    find_optimal_threshold,
+    get_calibration_curve,
+    get_classification_report,
+    get_confusion_matrix,
+    get_pr_curve,
+    get_roc_curve,
     l1_feature_selection_report,
 )
-
 
 # ── Helper fixture ──────────────────────────────────────────────────────────
 
@@ -399,3 +401,63 @@ class TestL1FeatureSelectionReport:
         weak_reg = l1_feature_selection_report(X_train, y_train, C=10.0)
         strong_reg = l1_feature_selection_report(X_train, y_train, C=0.01)
         assert strong_reg["n_features_selected"] <= weak_reg["n_features_selected"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  BOOTSTRAP CI / FIXED-THRESHOLD EVALUATION TESTS
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+@pytest.fixture(scope="module")
+def scored_labels():
+    """Noisy but informative scores for 400 synthetic labels."""
+    rng = np.random.default_rng(0)
+    y = rng.integers(0, 2, size=400)
+    p = np.clip(0.3 * y + rng.uniform(0, 0.7, size=400), 0, 1)
+    return y, p
+
+
+class TestBootstrapCI:
+    def test_interval_contains_estimate(self, scored_labels):
+        y, p = scored_labels
+        ci = bootstrap_ci(roc_auc_score, y, p, n_boot=300)
+        assert ci["ci_low"] <= ci["estimate"] <= ci["ci_high"]
+        assert ci["estimate"] == pytest.approx(roc_auc_score(y, p))
+        assert ci["ci_level"] == pytest.approx(0.95)
+
+    def test_deterministic_for_seed(self, scored_labels):
+        y, p = scored_labels
+        a = bootstrap_ci(roc_auc_score, y, p, n_boot=200, random_state=7)
+        b = bootstrap_ci(roc_auc_score, y, p, n_boot=200, random_state=7)
+        assert a == b
+
+    def test_skips_single_class_resamples(self):
+        y = np.array([0] * 9 + [1])
+        p = np.linspace(0, 1, 10)
+        ci = bootstrap_ci(roc_auc_score, y, p, n_boot=200)
+        assert 0 < ci["n_boot_used"] < 200
+
+    def test_length_mismatch_raises(self):
+        with pytest.raises(ValueError):
+            bootstrap_ci(roc_auc_score, np.array([0, 1]), np.array([0.1]))
+
+
+class TestEvaluateAtThreshold:
+    def test_confusion_counts_and_cost(self):
+        y = np.array([0, 0, 1, 1, 1])
+        p = np.array([0.1, 0.6, 0.2, 0.7, 0.9])
+        res = evaluate_at_threshold(y, p, 0.5, cost_fn=5.0, cost_fp=1.0, n_boot=50)
+        assert (res["tn"], res["fp"], res["fn"], res["tp"]) == (1, 1, 1, 2)
+        assert res["total_cost"] == pytest.approx(5.0 * 1 + 1.0 * 1)
+        assert res["cost_per_customer"] == pytest.approx(6.0 / 5)
+        assert res["precision"] == pytest.approx(2 / 3)
+        assert res["recall"] == pytest.approx(2 / 3)
+        assert res["threshold"] == 0.5
+
+    def test_reports_cis(self, scored_labels):
+        y, p = scored_labels
+        res = evaluate_at_threshold(y, p, 0.4, n_boot=200)
+        assert set(res["ci"]) == {"cost_per_customer", "precision", "recall", "roc_auc", "pr_auc"}
+        for ci in res["ci"].values():
+            assert ci["ci_low"] <= ci["estimate"] <= ci["ci_high"]
+        assert res["ci"]["cost_per_customer"]["estimate"] == pytest.approx(res["cost_per_customer"])

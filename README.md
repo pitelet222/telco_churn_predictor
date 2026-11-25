@@ -204,14 +204,15 @@ With ~26.5% churn, a trivial "nobody churns" classifier would already score ~73.
 - Simple averaging is robust and fast for production inference
 
 ### Decision Threshold: Cost-Based Tuning
-At the default 0.5 cutoff, the ensemble only catches **50.80% of churners** (recall) — every missed churner is a false negative. Since acquiring a replacement customer costs an estimated 5-25x more than retaining one (see [Business Problem](#business-problem)), `find_optimal_threshold()` in `src/evaluate.py` searches for the cutoff that minimizes `COST_FALSE_NEGATIVE × FN + COST_FALSE_POSITIVE × FP` (defaults: 5.0 / 1.0, the conservative low end of that range).
+At the default 0.5 cutoff, the ensemble only catches about half of the churners (recall), and every missed churner is a false negative. Acquiring a replacement customer costs an estimated 5-25x more than retaining one (see [Business Problem](#business-problem)), so `find_optimal_threshold()` in `src/evaluate.py` searches for the cutoff that minimizes `COST_FALSE_NEGATIVE × FN + COST_FALSE_POSITIVE × FP` (defaults: 5.0 / 1.0, the conservative low end of that range).
 
-| Threshold | Accuracy | Precision | Recall | F1 |
-|---|---|---|---|---|
-| 0.50 (naive) | 80.22% | 66.74% | 50.80% | 0.577 |
-| **0.19 (cost-optimal, deployed)** | 70.85% | 47.35% | **87.52%** | 0.615 |
+The threshold is **chosen on out-of-fold predictions from the training set, never on the test set**:
 
-`CHURN_THRESHOLD=0.19` is the deployed default (see [Configuration](#configuration)) — it trades precision for a near-doubling of recall, catching most at-risk customers at the cost of more (cheaper) unnecessary retention offers. Re-run `python -m src.train` to recompute this analysis (written to `models/model_metadata.json` → `threshold_analysis`); tune `COST_FALSE_NEGATIVE`/`COST_FALSE_POSITIVE` to match actual retention-offer economics.
+1. `oof_ensemble_proba()` in `src/train.py` runs `cross_val_predict` (5-fold stratified) for each ensemble component and averages the probabilities.
+2. `select_decision_threshold()` picks the cost-minimizing cutoff on those OOF probabilities.
+3. `evaluate_at_threshold()` scores the test set **once** at that fixed cutoff, with 95% bootstrap CIs for cost per customer, precision, recall, ROC-AUC and PR-AUC.
+
+The chosen cutoff is saved as `decision_threshold` in `models/model_metadata.json`, and the OOF and test numbers are saved under `threshold_analysis`. The API reads the cutoff from there, so it always matches the artifacts it was tuned for. `CHURN_THRESHOLD` is only an optional override, and the service logs a warning when it differs from the trained value. Re-run `python -m src.train` to recompute it, and tune `COST_FALSE_NEGATIVE`/`COST_FALSE_POSITIVE` to match actual retention-offer economics.
 
 ### Probability Calibration
 Tree ensembles (Gradient Boosting, CatBoost) tend to be overconfident. `src/train.py` fits an isotonic `CalibratedClassifierCV` for both during training and reports the Brier score before/after (`model_metadata.json` → `calibration`) — currently a diagnostic only; the deployed `gradient_boosting.pkl`/`catboost_model.pkl` stay uncalibrated because `app/churn_service.py` builds a SHAP `TreeExplainer` directly from those artifacts.
@@ -436,7 +437,7 @@ All settings live in `config.py` (Pydantic `BaseSettings`). They can be overridd
 | `OPENAI_API_KEY` | `""` | Required for chatbot & /advice endpoint |
 | `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model name |
 | `ENVIRONMENT` | `development` | `development` \| `staging` \| `production` |
-| `CHURN_THRESHOLD` | `0.19` | Classification cutoff (cost-optimal default; lower → higher recall) |
+| `CHURN_THRESHOLD` | unset | Optional override of the trained `decision_threshold` in `model_metadata.json` (a warning is logged on mismatch) |
 | `COST_FALSE_NEGATIVE` | `5.0` | Relative cost of a missed churner — used by `find_optimal_threshold()` |
 | `COST_FALSE_POSITIVE` | `1.0` | Relative cost of an unneeded retention offer — used by `find_optimal_threshold()` |
 | `API_KEY` | `""` | If set, all API requests require `X-API-Key` header |

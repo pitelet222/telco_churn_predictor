@@ -22,7 +22,7 @@ import pandas as pd
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 
@@ -33,6 +33,7 @@ from sklearn.utils import ClassifierTags, Tags, TargetTags
 
 from src.evaluate import (
     compute_overfitting_gap,
+    evaluate_at_threshold,
     evaluate_model,
     find_optimal_threshold,
     l1_feature_selection_report,
@@ -232,6 +233,50 @@ def ensemble_predict_proba(
     return probas.mean(axis=0)
 
 
+def oof_ensemble_proba(
+    X: pd.DataFrame,
+    y: pd.Series,
+    component_names: list[str] = ENSEMBLE_COMPONENTS,
+    n_splits: int = settings.CV_FOLDS,
+    random_state: int = settings.RANDOM_STATE,
+    model_configs: dict[str, tuple] | None = None,
+) -> np.ndarray:
+    """Out-of-fold soft-voting probabilities on the training set.
+
+    Each component is refit from its config on k-1 folds and predicts the
+    held-out fold (``cross_val_predict``); the per-component OOF
+    probabilities are then averaged exactly like ``ensemble_predict_proba``.
+    All components share one ``StratifiedKFold`` so every row is scored by
+    models that never saw it. These predictions are the right place to tune
+    the decision threshold: the test set stays untouched for reporting.
+    """
+    configs = model_configs if model_configs is not None else MODEL_CONFIGS
+    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    probas = []
+    for name in component_names:
+        cls, params = configs[name]
+        oof = cross_val_predict(cls(**params), X, y, cv=cv, method="predict_proba")
+        probas.append(oof[:, 1])
+    return np.mean(probas, axis=0)
+
+
+def select_decision_threshold(
+    y_train: pd.Series | np.ndarray,
+    oof_proba: np.ndarray,
+    cost_fn: float = settings.COST_FALSE_NEGATIVE,
+    cost_fp: float = settings.COST_FALSE_POSITIVE,
+) -> dict[str, float]:
+    """Pick the cost-minimizing threshold on out-of-fold *training* predictions.
+
+    Returns ``find_optimal_threshold``'s dict (threshold, total_cost,
+    precision, recall, f1 — all measured on the OOF predictions) plus
+    ``cost_per_customer`` so it can be compared with the test estimate.
+    """
+    result = find_optimal_threshold(y_train, oof_proba, cost_fn=cost_fn, cost_fp=cost_fp)
+    result["cost_per_customer"] = result["total_cost"] / len(oof_proba)
+    return result
+
+
 def cross_validate_ensemble(
     models: dict,
     X: pd.DataFrame,
@@ -274,8 +319,15 @@ def save_artifacts(
     l1_feature_selection: dict | None = None,
     per_model_gaps: dict | None = None,
     output_dir: Path = MODELS_DIR,
+    decision_threshold: float | None = None,
 ) -> None:
-    """Save ensemble component models, scaler, and metadata to disk."""
+    """Save ensemble component models, scaler, and metadata to disk.
+
+    ``decision_threshold`` is the serving cutoff (chosen on out-of-fold
+    training predictions); app/churn_service.py reads it from
+    ``model_metadata.json`` so the deployed cutoff always matches the
+    artifacts it was tuned for.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Save ensemble components
@@ -303,6 +355,7 @@ def save_artifacts(
         **ensemble_metrics,
         "cv_roc_auc_mean": float(cv_scores.mean()),
         "cv_roc_auc_std": float(cv_scores.std()),
+        "decision_threshold": decision_threshold,
         "threshold_analysis": threshold_analysis or {},
         "regularization": regularization or {},
         "l1_feature_selection": l1_feature_selection or {},
@@ -369,13 +422,35 @@ def run_training_pipeline() -> None:
     logger.info("Checking calibration of %s...", ", ".join(CALIBRATED_COMPONENTS))
     _, calibration_report = calibrate_models(trained, X_train, y_train, X_test, y_test)
 
-    # 6. Ensemble evaluation
-    logger.info("Evaluating ensemble...")
+    # 6. Decision threshold — chosen on out-of-fold TRAIN predictions so the
+    # test set below is only used once, for reporting.
+    cost_fn, cost_fp = settings.COST_FALSE_NEGATIVE, settings.COST_FALSE_POSITIVE
+    logger.info("Building out-of-fold ensemble predictions (%d-fold)...", settings.CV_FOLDS)
+    oof_proba = oof_ensemble_proba(X_train, y_train)
+    oof_selection = select_decision_threshold(y_train, oof_proba, cost_fn=cost_fn, cost_fp=cost_fp)
+    decision_threshold = oof_selection["threshold"]
+    logger.info(
+        "Decision threshold (OOF train, cost FN=%.1f, FP=%.1f): %.2f "
+        "(OOF precision=%.4f, recall=%.4f, cost/customer=%.4f)",
+        cost_fn, cost_fp, decision_threshold,
+        oof_selection["precision"], oof_selection["recall"], oof_selection["cost_per_customer"],
+    )
+
+    # 7. Ensemble evaluation on the held-out test set, at the fixed threshold
+    logger.info("Evaluating ensemble on test at threshold %.2f...", decision_threshold)
     proba_ensemble = ensemble_predict_proba(trained, X_test)
     proba_ensemble_train = ensemble_predict_proba(trained, X_train)
-    y_pred_ensemble = (proba_ensemble >= settings.CHURN_THRESHOLD).astype(int)
+    test_at_threshold = evaluate_at_threshold(
+        y_test, proba_ensemble, decision_threshold,
+        cost_fn=cost_fn, cost_fp=cost_fp, random_state=settings.RANDOM_STATE,
+    )
+    cost_ci = test_at_threshold["ci"]["cost_per_customer"]
+    logger.info(
+        "Test @ %.2f — precision=%.4f, recall=%.4f, cost/customer=%.4f (95%% CI %.4f-%.4f)",
+        decision_threshold, test_at_threshold["precision"], test_at_threshold["recall"],
+        test_at_threshold["cost_per_customer"], cost_ci["ci_low"], cost_ci["ci_high"],
+    )
 
-    from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
     ensemble_train_roc_auc = float(roc_auc_score(y_train, proba_ensemble_train))
     ensemble_train_pr_auc = float(average_precision_score(y_train, proba_ensemble_train))
     ensemble_test_roc_auc = float(roc_auc_score(y_test, proba_ensemble))
@@ -384,10 +459,10 @@ def run_training_pipeline() -> None:
         "test_roc_auc": ensemble_test_roc_auc,
         "test_pr_auc": ensemble_test_pr_auc,
         "test_brier": float(brier_score_loss(y_test, proba_ensemble)),
-        "test_accuracy": float(accuracy_score(y_test, y_pred_ensemble)),
-        "test_precision": float(precision_score(y_test, y_pred_ensemble, zero_division=0)),
-        "test_recall": float(recall_score(y_test, y_pred_ensemble, zero_division=0)),
-        "test_f1": float(f1_score(y_test, y_pred_ensemble, zero_division=0)),
+        "test_accuracy": test_at_threshold["accuracy"],
+        "test_precision": test_at_threshold["precision"],
+        "test_recall": test_at_threshold["recall"],
+        "test_f1": test_at_threshold["f1"],
         "train_roc_auc": ensemble_train_roc_auc,
         "train_pr_auc": ensemble_train_pr_auc,
         "roc_auc_gap": ensemble_train_roc_auc - ensemble_test_roc_auc,
@@ -405,24 +480,19 @@ def run_training_pipeline() -> None:
         ensemble_metrics["pr_auc_gap"],
     )
 
-    # 7. Cost-based threshold optimization
-    threshold_analysis = find_optimal_threshold(
-        y_test,
-        proba_ensemble,
-        cost_fn=settings.COST_FALSE_NEGATIVE,
-        cost_fp=settings.COST_FALSE_POSITIVE,
-    )
-    logger.info(
-        "Optimal threshold (cost FN=%.1f, FP=%.1f): %.2f "
-        "(precision=%.4f, recall=%.4f, f1=%.4f) vs configured CHURN_THRESHOLD=%.2f",
-        settings.COST_FALSE_NEGATIVE,
-        settings.COST_FALSE_POSITIVE,
-        threshold_analysis["threshold"],
-        threshold_analysis["precision"],
-        threshold_analysis["recall"],
-        threshold_analysis["f1"],
-        settings.CHURN_THRESHOLD,
-    )
+    threshold_analysis = {
+        "selected_on": f"out-of-fold ensemble predictions on the training set ({settings.CV_FOLDS}-fold)",
+        "cost_false_negative": cost_fn,
+        "cost_false_positive": cost_fp,
+        "threshold": decision_threshold,
+        "oof_train": oof_selection,
+        "test": test_at_threshold,
+    }
+    if settings.CHURN_THRESHOLD is not None:
+        logger.warning(
+            "CHURN_THRESHOLD=%.2f is set: it overrides the trained decision_threshold=%.2f at serving time",
+            settings.CHURN_THRESHOLD, decision_threshold,
+        )
 
     # 8. Cross-validation
     logger.info("Cross-validating ensemble (%d-fold)...", settings.CV_FOLDS)
@@ -454,7 +524,7 @@ def run_training_pipeline() -> None:
         trained, scaler, ensemble_metrics, cv_scores, X_train, X_test,
         calibration_report=calibration_report, threshold_analysis=threshold_analysis,
         regularization=regularization, l1_feature_selection=l1_report,
-        per_model_gaps=gap_reports,
+        per_model_gaps=gap_reports, decision_threshold=decision_threshold,
     )
 
     logger.info("=" * 70)
