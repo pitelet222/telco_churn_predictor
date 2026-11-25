@@ -217,6 +217,14 @@ The chosen cutoff is saved as `decision_threshold` in `models/model_metadata.jso
 ### Probability Calibration
 Tree ensembles (Gradient Boosting, CatBoost) tend to be overconfident. `src/train.py` fits an isotonic `CalibratedClassifierCV` for both during training and reports the Brier score before/after (`model_metadata.json` → `calibration`) — currently a diagnostic only; the deployed `gradient_boosting.pkl`/`catboost_model.pkl` stay uncalibrated because `app/churn_service.py` builds a SHAP `TreeExplainer` directly from those artifacts.
 
+### SHAP Explanations of the Served Ensemble
+The risk factors returned by `/predict` explain the probability the API actually serves: the weighted soft-voting average of Logistic Regression, Gradient Boosting and CatBoost. `app/explainer.py` computes per-component SHAP values in **probability** space and combines them with the ensemble weights from `model_metadata.json`:
+
+- Gradient Boosting and CatBoost: `shap.TreeExplainer(model_output="probability", feature_perturbation="interventional")` against a background set (exact).
+- Logistic Regression: interventional SHAP of `sigmoid(log-odds)`, estimated with vectorised, fixed-seed antithetic permutation sampling (exactly additive, deterministic, error of a few tenths of a percentage point). `LinearExplainer` alone would only explain the log-odds.
+
+For every prediction, `base_value + sum(SHAP values) = served churn probability`, where `base_value` is the ensemble's mean probability over the background set, so each factor is reported in **percentage points of churn probability**. The background is 100 scaled training rows, sampled with `RANDOM_STATE` and saved by `src/train.py` as `models/shap_background.csv`. The explainer is built once at API startup and takes a few tens of milliseconds per request. If shap cannot be loaded, `/predict` falls back to the manual EDA rules (`risk_source: "manual"`).
+
 ### Bias-Variance: Train-Test Gap & Regularization
 `compute_overfitting_gap()` in `src/evaluate.py` compares train vs. test ROC-AUC/PR-AUC for every model and the ensemble, logging the gap to `model_metadata.json` → `per_model_train_test_gap` / `ensemble` (`roc_auc_gap`, `pr_auc_gap`) on every training run:
 
@@ -324,6 +332,7 @@ The project includes **172 tests** covering the core logic, configuration, loggi
 |---|---|---|
 | `test_api.py` | 40 | All 4 API endpoints, input validation (422s), error handling, edge cases |
 | `test_churn_service.py` | ~40 | Feature encoding, prediction pipeline, SHAP, fallback rules, summaries |
+| `test_explainer.py` | ~13 | Ensemble SHAP additivity (base + sum = served probability), LR SHAP vs brute-force Shapley, latency |
 | `test_config.py` | ~18 | Default values, types, path validation, env overrides |
 | `test_evaluate.py` | ~12 | Metrics computation, confusion matrix, ROC, model comparison |
 | `test_log_config.py` | ~10 | Handler setup, file creation, log writing, suppression |

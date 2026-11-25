@@ -8,18 +8,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import joblib
 import numpy as np
 import pandas as pd
 
+from app.explainer import BACKGROUND_FILENAME, EnsembleExplainer, Explanation
 from config import settings
 from log_config import get_logger
-from src.data_preprocessing import FEATURE_COLUMNS, transform_record  # noqa: F401 (re-exported)
-
-if TYPE_CHECKING:
-    import shap
+from src.data_preprocessing import FEATURE_COLUMNS, transform_record
 
 logger = get_logger(__name__)
 
@@ -168,22 +166,58 @@ def get_decision_threshold() -> float:
     return _threshold_cache[1]
 
 
-def _get_explainer() -> shap.TreeExplainer:
-    """Load SHAP TreeExplainer for model explanations (cached).
+# Order of the served components and their names in model_metadata.json.
+_COMPONENT_NAMES = {
+    "lr": "Logistic Regression",
+    "gb": "Gradient Boosting",
+    "cat": "CatBoost",
+}
 
-    Uses the Gradient Boosting model because tree-based explainers
-    are fast and produce accurate SHAP values.
+
+def get_ensemble_weights() -> dict[str, float]:
+    """Soft-voting weights per component, from model_metadata.json.
+
+    Falls back to equal weights when the metadata does not list them.
+    """
+    models, _, metadata = _load_artifacts()
+    names = (metadata or {}).get("ensemble_components")
+    weights = (metadata or {}).get("weights")
+    if names and weights and len(names) == len(weights):
+        by_name = dict(zip(names, weights, strict=True))
+        raw = {key: float(by_name[name]) for key, name in _COMPONENT_NAMES.items() if name in by_name}
+        if set(raw) == set(models):
+            total = sum(raw.values())
+            return {key: w / total for key, w in raw.items()}
+    return {key: 1.0 / len(models) for key in models}
+
+
+def _load_background() -> pd.DataFrame:
+    """Scaled SHAP background rows persisted by src/train.py."""
+    path = MODELS_DIR / BACKGROUND_FILENAME
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} is missing; retrain (python -m src.train) to write the SHAP background set"
+        )
+    background = pd.read_csv(path)
+    missing = set(FEATURE_COLUMNS) - set(background.columns)
+    if missing:
+        raise ValueError(f"{path} lacks feature columns: {sorted(missing)}")
+    return background[FEATURE_COLUMNS]
+
+
+def get_explainer() -> EnsembleExplainer:
+    """SHAP explainer for the served ensemble (built once, then cached).
+
+    The API builds it at startup (api/main.py lifespan). It raises if shap
+    cannot be imported (e.g. Windows Application Control blocks its native
+    extension) or the background file is missing; predict_churn then falls
+    back to the manual risk rules.
     """
     global _explainer
     if _explainer is None:
-        # Imported lazily: shap ships a native extension that some hosts
-        # block (e.g. Windows Application Control). Prediction must keep
-        # working there; predict_churn falls back to manual risk factors.
-        import shap
-
-        logger.info("Initialising SHAP TreeExplainer...")
+        logger.info("Initialising SHAP ensemble explainer...")
         models, _, _ = _load_artifacts()
-        _explainer = shap.TreeExplainer(models["gb"])
+        _explainer = EnsembleExplainer(models, get_ensemble_weights(), _load_background())
         logger.info("SHAP explainer ready")
     return _explainer
 
@@ -228,12 +262,12 @@ def predict_churn(customer_data: dict) -> dict:
         scaler.transform(features), columns=features.columns
     )
 
-    # Soft voting: average predicted probabilities from 3 models
-    probas = np.array([
-        m.predict_proba(features_scaled)[0][1]
-        for m in models.values()
-    ])
-    proba = float(probas.mean())
+    # Soft voting: weighted average of the components' P(churn)
+    weights = get_ensemble_weights()
+    proba = float(sum(
+        weights[name] * m.predict_proba(features_scaled)[0][1]
+        for name, m in models.items()
+    ))
 
     # Risk level — bands are relative to the trained decision threshold
     # (model_metadata.json -> decision_threshold; CHURN_THRESHOLD overrides).
@@ -250,7 +284,7 @@ def predict_churn(customer_data: dict) -> dict:
     # Detect key risk factors using SHAP (model-based),
     # with fallback to manual rules if SHAP fails.
     try:
-        risk_factors = _detect_risk_factors_shap(features_scaled.values, features)
+        risk_factors = _detect_risk_factors_shap(features_scaled, features)
         risk_source = "shap"
         logger.debug("SHAP risk factors computed (%d factors)", len(risk_factors))
     except Exception as exc:  # noqa: BLE001 - any SHAP failure falls back to manual rules
@@ -320,12 +354,14 @@ def _format_shap_factor(feature: str, shap_value: float, feat_value: float) -> s
     Parameters
     ----------
     feature    : encoded column name (e.g. "Contract_two year")
-    shap_value : SHAP contribution (positive = pushes toward churn)
+    shap_value : SHAP contribution in probability units (0.05 = +5 percentage
+                 points of churn probability; positive pushes toward churn)
     feat_value : raw feature value for this customer
     """
     label = _FEATURE_LABELS.get(feature, feature)
-    pct = abs(shap_value) * 100
+    pp = abs(shap_value) * 100
     direction = "increases" if shap_value > 0 else "decreases"
+    effect = f"{direction} churn probability by {pp:.1f} percentage points"
 
     # For binary features interpret the 0/1 value
     if feat_value in (0.0, 1.0) and feature not in (
@@ -333,32 +369,46 @@ def _format_shap_factor(feature: str, shap_value: float, feat_value: float) -> s
         "AvgMonthlyCharges", "TotalServices",
     ):
         status = "Yes" if feat_value == 1 else "No"
-        return f"{label}: {status} — {direction} risk by {pct:.1f}%"
+        return f"{label}: {status} — {effect}"
 
     # For numeric features include the value
     if feature == "tenure":
-        return f"{label}: {int(feat_value)} months — {direction} risk by {pct:.1f}%"
+        return f"{label}: {int(feat_value)} months — {effect}"
     if feature in ("MonthlyCharges", "TotalCharges", "AvgMonthlyCharges"):
-        return f"{label}: ${feat_value:,.2f} — {direction} risk by {pct:.1f}%"
+        return f"{label}: ${feat_value:,.2f} — {effect}"
     if feature == "TotalServices":
-        return f"{label}: {int(feat_value)} — {direction} risk by {pct:.1f}%"
+        return f"{label}: {int(feat_value)} — {effect}"
 
-    return f"{label} — {direction} risk by {pct:.1f}%"
+    return f"{label} — {effect}"
+
+
+def explain_customer(customer_data: dict) -> Explanation:
+    """SHAP explanation of the served ensemble probability for one customer.
+
+    ``base_value + values.sum()`` equals the probability returned by
+    predict_churn (values are in probability units). Requires shap.
+    """
+    _, scaler, _ = _load_artifacts()
+    features = _encode_customer(customer_data)
+    features_scaled = pd.DataFrame(scaler.transform(features), columns=features.columns)
+    return get_explainer().explain(features_scaled)[0]
 
 
 def _detect_risk_factors_shap(
-    features_scaled: np.ndarray,
+    features_scaled: pd.DataFrame,
     features_df: pd.DataFrame,
     top_n: int = settings.SHAP_TOP_N,
 ) -> list[str]:
     """Use SHAP to find the features that most influence THIS prediction.
 
-    Unlike the manual heuristic rules, this reflects what the model
-    actually learned and is personalised to each individual customer.
+    The SHAP values explain the whole served ensemble (LR + GB + CatBoost,
+    weighted as in model_metadata.json) in probability units, so each
+    factor's number is its contribution in percentage points of churn
+    probability relative to the background average.
 
     Parameters
     ----------
-    features_scaled : scaled feature array (output of scaler.transform)
+    features_scaled : scaled single-row feature frame (scaler.transform output)
     features_df     : unscaled DataFrame (to display original values)
     top_n           : how many top risk factors to return
 
@@ -366,32 +416,20 @@ def _detect_risk_factors_shap(
     -------
     list[str]  human-readable risk factor descriptions
     """
-    explainer = _get_explainer()
-    shap_values = explainer.shap_values(features_scaled)
+    explanation = get_explainer().explain(features_scaled)[0]
 
-    # Handle models that return [class_0_shap, class_1_shap]
-    if isinstance(shap_values, list):
-        shap_values = shap_values[1]  # Take Churn (class 1) contributions
-
-    # Build a DataFrame of feature impacts
     impacts = pd.DataFrame({
-        "feature": features_df.columns,
-        "shap_value": shap_values[0],                   # SHAP for this row
-        "feat_value": features_df.iloc[0].values,        # Original values
+        "feature": explanation.feature_names,
+        "shap_value": explanation.values,
+        "feat_value": features_df[explanation.feature_names].iloc[0].values,
     })
-
-    # Sort by absolute impact (most influential first)
     impacts["abs_impact"] = impacts["shap_value"].abs()
-    impacts = impacts.sort_values("abs_impact", ascending=False)
+    top = impacts.sort_values("abs_impact", ascending=False).head(top_n)
 
-    # Take the top_n most impactful features
-    top = impacts.head(top_n)
-
-    factors = [
+    return [
         _format_shap_factor(row["feature"], row["shap_value"], row["feat_value"])
         for _, row in top.iterrows()
     ]
-    return factors
 
 
 # ── Fallback: manual heuristic rules ────────────────────────────────────────

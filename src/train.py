@@ -31,6 +31,7 @@ import lightgbm as lgb
 from catboost import CatBoostClassifier
 from sklearn.utils import ClassifierTags, Tags, TargetTags
 
+from app.explainer import BACKGROUND_FILENAME, BACKGROUND_SIZE, sample_background
 from src.evaluate import (
     compute_overfitting_gap,
     evaluate_at_threshold,
@@ -306,6 +307,20 @@ def cross_validate_ensemble(
 
 # ── Persistence ──────────────────────────────────────────────────────────────
 
+def save_shap_background(
+    X_train_scaled: pd.DataFrame,
+    output_dir: Path = MODELS_DIR,
+    n: int = BACKGROUND_SIZE,
+    random_state: int = settings.RANDOM_STATE,
+) -> Path:
+    """Persist a deterministic sample of scaled training rows for SHAP."""
+    background = sample_background(X_train_scaled, n=n, random_state=random_state)
+    path = output_dir / BACKGROUND_FILENAME
+    background.to_csv(path, index=False)
+    logger.info("Saved %s (%d rows)", BACKGROUND_FILENAME, len(background))
+    return path
+
+
 def save_artifacts(
     models: dict,
     scaler: StandardScaler,
@@ -344,6 +359,10 @@ def save_artifacts(
     joblib.dump(scaler, output_dir / "scaler.pkl")
     logger.info("Saved scaler.pkl")
 
+    # SHAP background: a fixed sample of scaled training rows, used by
+    # app/explainer.py as the reference distribution for the served ensemble.
+    save_shap_background(X_train, output_dir)
+
     # Metadata
     metadata = {
         "model_name": "Telco Customer Churn - Ensemble Predictor",
@@ -364,6 +383,12 @@ def save_artifacts(
         "test_set_size": len(X_test),
         "n_features": X_train.shape[1],
         "feature_scaling": "StandardScaler (fitted on training data)",
+        "shap_background": {
+            "file": BACKGROUND_FILENAME,
+            "rows": min(BACKGROUND_SIZE, len(X_train)),
+            "source": "random sample of scaled training rows",
+            "random_state": settings.RANDOM_STATE,
+        },
         "target_variable": "Churn",
         "training_date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "notes": "Ensemble selected over individual models due to marginally better generalization",

@@ -23,10 +23,16 @@ logger = get_logger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Pre-load model artifacts so the first request isn't slow."""
+    """Pre-load model artifacts and the SHAP explainer so requests stay fast."""
     logger.info("Loading model artifacts at startup …")
-    from app.churn_service import _load_artifacts
+    from app.churn_service import _load_artifacts, get_explainer
     _load_artifacts()
+    try:
+        get_explainer()
+    except Exception as exc:  # noqa: BLE001 - predictions still work without SHAP
+        logger.warning(
+            "SHAP explainer unavailable (%s); risk factors will use manual rules", exc
+        )
     logger.info("Model artifacts ready — API is live")
     yield
     logger.info("API shutting down")

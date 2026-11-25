@@ -409,10 +409,11 @@ class TestFormatShapFactor:
         result = _format_shap_factor("tenure", -0.15, 60.0)
         assert "decreases" in result
 
-    def test_percentage_is_included(self):
-        """The risk percentage should be in the output."""
+    def test_percentage_points_are_included(self):
+        """SHAP values are probability units, shown as percentage points."""
         result = _format_shap_factor("tenure", 0.123, 12.0)
-        assert "12.3%" in result
+        assert "12.3 percentage points" in result
+        assert "%" not in result
 
     def test_uses_human_label(self):
         """Should use the human-readable label, not the technical column name."""
