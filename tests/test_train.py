@@ -6,6 +6,8 @@ Covers:
     - split_and_scale: stratification, scaling, no data leakage
 """
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -16,7 +18,9 @@ from sklearn.tree import DecisionTreeClassifier
 
 import src.train as train_mod
 from src.train import (
+    compare_models_cv,
     load_data,
+    load_tuned_configs,
     oof_ensemble_proba,
     select_decision_threshold,
     split_and_scale,
@@ -242,9 +246,127 @@ class TestPipelineThresholdNotTunedOnTest:
         ensemble_metrics = captured["args"][2]
         assert ensemble_metrics["test_recall"] == analysis["test"]["recall"]
 
+        # Model selection / CV come from train-only repeated CV (5 x 3).
+        cv_summary = captured["args"][3]
+        assert cv_summary["pr_auc"]["n_folds"] == 15
+        selection = kw["model_selection"]
+        assert "Ensemble" in selection["models"]
+        assert selection["models"]["Ensemble"] == cv_summary
+
+        # Hyperparameters: stale tuning results (other defaults) are not adopted.
+        hp = kw["hyperparameters"]
+        assert not any(m["adopted"] for m in hp["models"].values())
+
+        # Test evaluation: CIs, naive baselines and the gains table.
+        ev = kw["test_evaluation"]
+        assert set(ev["bootstrap_ci"]) == {"roc_auc", "pr_auc", "brier", "cost_per_customer"}
+        assert {"contact_all", "contact_none", "model"} <= set(ev["naive_baselines"])
+        assert [g["fraction"] for g in ev["gains"]] == [0.1, 0.2, 0.3]
+
+        # Calibration is assessed on OOF train predictions.
+        cal = kw["calibration_report"]
+        assert cal["oof_uncalibrated"]["n"] == n_train
+        assert isinstance(cal["applied"], bool)
+
         # Risk bands come from the same train-only OOF scores (never test).
         bands = kw["risk_bands"]
         assert bands["n_oof"] == n_train
         assert bands["labels"] == ["Low", "Medium", "High", "Very High"]
         assert bands["cutoffs"] == sorted(bands["cutoffs"])
         assert sum(v["share"] for v in bands["oof_band_summary"].values()) == pytest.approx(1.0)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  TUNED HYPERPARAMETERS / TRAIN-ONLY MODEL COMPARISON
+# ═══════════════════════════════════════════════════════════════════════════
+
+_BASE = {
+    "lr": (LogisticRegression, {"max_iter": 500, "C": 1.0}),
+    "tree": (DecisionTreeClassifier, {"max_depth": 3}),
+}
+
+
+def _write_tuned(tmp_path, **entries):
+    path = tmp_path / "tuned.json"
+    path.write_text(json.dumps(entries))
+    return path
+
+
+class TestLoadTunedConfigs:
+    def test_missing_file_keeps_defaults(self, tmp_path):
+        configs, report = load_tuned_configs(tmp_path / "nope.json", _BASE)
+        assert configs == _BASE
+        assert "note" in report
+
+    def test_adopted_params_are_merged(self, tmp_path):
+        path = _write_tuned(tmp_path, lr={
+            "baseline_params": {"max_iter": 500, "C": 1.0},
+            "best_params": {"max_iter": 500, "C": 0.3},
+            "tuned_overrides": {"C": 0.3},
+            "adopt": True,
+            "selection": {"rationale": "adopted: gain > 1 SE", "gain_mean": 0.02, "gain_se": 0.005},
+        })
+        configs, report = load_tuned_configs(path, _BASE)
+        assert configs["lr"] == (LogisticRegression, {"max_iter": 500, "C": 0.3})
+        assert configs["tree"] == _BASE["tree"]
+        assert report["models"]["lr"]["adopted"] is True
+        assert report["models"]["lr"]["rationale"] == "adopted: gain > 1 SE"
+
+    def test_rejected_params_keep_defaults(self, tmp_path):
+        path = _write_tuned(tmp_path, lr={
+            "baseline_params": {"max_iter": 500, "C": 1.0},
+            "best_params": {"max_iter": 500, "C": 0.3},
+            "adopt": False,
+            "selection": {"rationale": "kept defaults: gain within 1 SE"},
+        })
+        configs, report = load_tuned_configs(path, _BASE)
+        assert configs["lr"] == _BASE["lr"]
+        assert report["models"]["lr"]["adopted"] is False
+        assert "within 1 SE" in report["models"]["lr"]["rationale"]
+
+    def test_stale_baseline_is_not_adopted(self, tmp_path):
+        path = _write_tuned(tmp_path, lr={
+            "baseline_params": {"max_iter": 500, "C": 5.0},
+            "best_params": {"max_iter": 500, "C": 0.3},
+            "adopt": True,
+            "selection": {"rationale": "adopted"},
+        })
+        configs, report = load_tuned_configs(path, _BASE)
+        assert configs["lr"] == _BASE["lr"]
+        assert "stale" in report["models"]["lr"]["rationale"]
+
+    def test_legacy_file_without_selection_is_not_adopted(self, tmp_path):
+        path = _write_tuned(tmp_path, lr={
+            "best_params": {"C": 0.3}, "best_cv_pr_auc": 0.7, "improvement": 0.01,
+        })
+        configs, report = load_tuned_configs(path, _BASE)
+        assert configs["lr"] == _BASE["lr"]
+        assert report["models"]["lr"]["adopted"] is False
+
+    def test_repo_tuning_file_is_consistent_with_defaults(self):
+        """The committed tuned_hyperparameters.json was made against the current defaults."""
+        _, report = load_tuned_configs()
+        assert report["models"], "models/tuned_hyperparameters.json has no entries"
+        for entry in report["models"].values():
+            assert "stale" not in entry["rationale"]
+            assert "predates" not in entry["rationale"]
+
+
+class TestCompareModelsCv:
+    def test_shared_folds_and_ensemble_comparison(self, synthetic_xy):
+        X, y = synthetic_xy
+        report, folds = compare_models_cv(
+            X, y, _CHEAP_CONFIGS, component_names=["lr", "tree"],
+            n_splits=3, n_repeats=2, random_state=0,
+        )
+        assert set(report["models"]) == {"lr", "tree", "Ensemble"}
+        for name, summary in report["models"].items():
+            assert summary["pr_auc"]["n_folds"] == 6
+            assert summary["pr_auc"]["mean"] == pytest.approx(np.mean(folds[name]["pr_auc"]))
+        assert report["best_single_model"] in {"lr", "tree"}
+        assert report["ranking_by_pr_auc"][0] in report["models"]
+        evs = report["ensemble_vs_best_single"]
+        best = report["best_single_model"]
+        assert evs["gain_mean"] == pytest.approx(
+            np.mean(np.array(folds["Ensemble"]["pr_auc"]) - np.array(folds[best]["pr_auc"]))
+        )

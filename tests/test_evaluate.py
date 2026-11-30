@@ -21,13 +21,19 @@ from src.evaluate import (
     compute_overfitting_gap,
     evaluate_at_threshold,
     evaluate_model,
+    evaluate_policy,
+    expected_calibration_error,
     find_optimal_threshold,
+    gains_table,
     get_calibration_curve,
     get_classification_report,
     get_confusion_matrix,
     get_pr_curve,
     get_roc_curve,
     l1_feature_selection_report,
+    month_to_month_short_tenure_rule,
+    naive_baselines,
+    reliability_report,
 )
 
 # ── Helper fixture ──────────────────────────────────────────────────────────
@@ -457,7 +463,122 @@ class TestEvaluateAtThreshold:
     def test_reports_cis(self, scored_labels):
         y, p = scored_labels
         res = evaluate_at_threshold(y, p, 0.4, n_boot=200)
-        assert set(res["ci"]) == {"cost_per_customer", "precision", "recall", "roc_auc", "pr_auc"}
+        assert set(res["ci"]) == {
+            "cost_per_customer", "precision", "recall", "roc_auc", "pr_auc", "brier",
+        }
         for ci in res["ci"].values():
             assert ci["ci_low"] <= ci["estimate"] <= ci["ci_high"]
         assert res["ci"]["cost_per_customer"]["estimate"] == pytest.approx(res["cost_per_customer"])
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  CALIBRATION / GAINS / NAIVE BASELINE TESTS
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestReliabilityReport:
+    def test_perfect_bins_have_zero_ece(self):
+        # Two bins, each with an observed rate equal to its predicted value.
+        y = np.array([0, 0, 0, 1, 1, 1, 1, 0])
+        p = np.array([0.25] * 4 + [0.75] * 4)
+        y[:4] = [0, 0, 0, 1]
+        y[4:] = [1, 1, 1, 0]
+        rep = reliability_report(y, p, n_bins=10)
+        assert rep["ece"] == pytest.approx(0.0)
+        assert rep["mce"] == pytest.approx(0.0)
+        assert len(rep["bins"]) == 2
+        assert sum(b["n"] for b in rep["bins"]) == len(y)
+
+    def test_known_ece_and_bias(self):
+        y = np.array([0, 0, 0, 0])
+        p = np.array([0.2, 0.2, 0.6, 0.6])
+        rep = reliability_report(y, p, n_bins=5)
+        # Two half-sized bins with gaps 0.2 and 0.6 -> ECE 0.4
+        assert rep["ece"] == pytest.approx(0.4)
+        assert rep["mce"] == pytest.approx(0.6)
+        assert rep["calibration_in_the_large"] == pytest.approx(0.4)
+        assert rep["brier"] == pytest.approx(np.mean(p**2))
+        assert expected_calibration_error(y, p, n_bins=5) == pytest.approx(0.4)
+
+    def test_probability_one_falls_in_last_bin(self):
+        rep = reliability_report(np.array([1, 0]), np.array([1.0, 0.0]), n_bins=4)
+        assert rep["bins"][-1]["bin_high"] == 1.0
+        assert rep["ece"] == pytest.approx(0.0)
+
+    def test_length_mismatch_and_empty_raise(self):
+        with pytest.raises(ValueError):
+            reliability_report(np.array([0, 1]), np.array([0.1]))
+        with pytest.raises(ValueError):
+            reliability_report(np.array([]), np.array([]))
+
+
+class TestGainsTable:
+    def test_known_lift(self):
+        # 10 customers, 3 churners ranked at positions 1, 2 and 6.
+        y = np.array([1, 1, 0, 0, 0, 1, 0, 0, 0, 0])
+        s = np.linspace(1.0, 0.1, 10)
+        rows = gains_table(y, s, fractions=(0.1, 0.2, 0.3))
+        assert [r["n_contacted"] for r in rows] == [1, 2, 3]
+        assert [r["churners_captured"] for r in rows] == [1, 2, 2]
+        assert rows[1]["precision"] == pytest.approx(1.0)
+        assert rows[1]["capture_rate"] == pytest.approx(2 / 3)
+        assert rows[1]["lift"] == pytest.approx(1.0 / 0.3)
+        assert rows[2]["score_cutoff"] == pytest.approx(s[2])
+
+    def test_random_scores_have_lift_near_one(self):
+        rng = np.random.default_rng(0)
+        y = rng.integers(0, 2, 20000)
+        rows = gains_table(y, rng.uniform(size=y.size), fractions=(0.2,))
+        assert rows[0]["lift"] == pytest.approx(1.0, abs=0.05)
+
+    def test_invalid_fraction_raises(self):
+        with pytest.raises(ValueError):
+            gains_table(np.array([0, 1]), np.array([0.1, 0.9]), fractions=(0.0,))
+
+
+class TestMonthToMonthRule:
+    def test_flags_only_short_tenure_month_to_month(self):
+        X = pd.DataFrame({
+            "tenure": [3, 30, 3, 11.9, 12],
+            "Contract_one year": [0, 0, 1, 0, 0],
+            "Contract_two year": [0, 0, 0, 0, 0],
+        })
+        np.testing.assert_array_equal(month_to_month_short_tenure_rule(X), [1, 0, 0, 1, 0])
+
+    def test_missing_columns_raise(self):
+        with pytest.raises(KeyError):
+            month_to_month_short_tenure_rule(pd.DataFrame({"tenure": [1]}))
+
+
+class TestNaiveBaselines:
+    def test_policy_costs(self):
+        y = np.array([1, 0, 0, 1, 0])
+        res = evaluate_policy(y, np.array([1, 1, 0, 0, 0]), cost_fn=5, cost_fp=1, n_boot=50)
+        assert (res["tp"], res["fp"], res["fn"]) == (1, 1, 1)
+        assert res["cost_per_customer"] == pytest.approx((5 * 1 + 1 * 1) / 5)
+        assert res["contact_rate"] == pytest.approx(0.4)
+
+    def test_contact_all_and_none_costs(self, scored_labels):
+        y, p = scored_labels
+        res = naive_baselines(y, (p >= 0.3).astype(int), cost_fn=5, cost_fp=1, n_boot=100)
+        n, pos = len(y), int(np.sum(y))
+        assert res["contact_all"]["cost_per_customer"] == pytest.approx((n - pos) / n)
+        assert res["contact_none"]["cost_per_customer"] == pytest.approx(5 * pos / n)
+        assert "m2m_tenure_lt_12" not in res
+
+    def test_saving_is_baseline_minus_model_with_ci(self, scored_labels):
+        y, p = scored_labels
+        model = (p >= 0.3).astype(int)
+        rule = (p >= 0.8).astype(int)
+        res = naive_baselines(y, model, rule_contact=rule, n_boot=200)
+        for name in ("contact_all", "contact_none", "m2m_tenure_lt_12"):
+            sv = res[name]["cost_saving_vs_baseline"]
+            expected = res[name]["cost_per_customer"] - res["model"]["cost_per_customer"]
+            assert sv["estimate"] == pytest.approx(expected)
+            assert sv["ci_low"] <= sv["estimate"] <= sv["ci_high"]
+
+    def test_model_equal_to_baseline_saves_nothing(self, scored_labels):
+        y, _ = scored_labels
+        res = naive_baselines(y, np.ones_like(y), n_boot=50)
+        sv = res["contact_all"]["cost_saving_vs_baseline"]
+        assert sv["estimate"] == 0.0 and sv["ci_low"] == 0.0 and sv["ci_high"] == 0.0

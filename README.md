@@ -195,8 +195,20 @@ With ~26.5% churn, a trivial "nobody churns" classifier would already score ~73.
 ### Selected Model: Soft Voting Ensemble
 - **Strategy**: Average predicted probabilities from 3 best models
 - **Components**: Logistic Regression + Gradient Boosting + CatBoost
-- **Cross-validation**: 5-fold Stratified CV, ROC-AUC = 0.8479 ± 0.012
+- **Cross-validation**: train-only repeated stratified CV (5 × 3), mean ± SD of ROC-AUC / PR-AUC / Brier in `model_metadata.json` → `cv_ensemble` (older runs: 5-fold ROC-AUC = 0.8479 ± 0.012)
 - **Stability**: small train-test gap (ROC-AUC 0.886 → 0.847, Δ0.039; PR-AUC 0.750 → 0.659, Δ0.091) — mild overfitting, well within the range expected for a soft-voting ensemble of tree models
+
+### Model Selection & Hyperparameter Tuning (train only)
+Nothing is chosen on the test set. `compare_models_cv()` in `src/train.py` scores all 6 models and the ensemble on the **same** `RepeatedStratifiedKFold` folds of the training split (5 folds × 3 repeats) and reports ROC-AUC, PR-AUC and Brier as **mean ± SD** (`model_metadata.json` → `model_selection`, `cv_ensemble`). The ensemble is compared with the best single model by the paired per-fold PR-AUC difference (`ensemble_vs_best_single`). The per-model test table above is for reference only.
+
+`python -m src.tune` runs an Optuna search per ensemble component on stratified 5-fold CV PR-AUC, starting from the defaults in `MODEL_CONFIGS` (so Logistic Regression uses the same `liblinear` solver and `l1_ratio` parametrisation in tuning and training). The best trial is optimistic (best of 30 on the folds used to pick it), so `select_tuned_params()` re-scores the defaults and the tuned values on **fresh** repeated 5×3 folds (a different seed) and marks the tuned values `adopt: true` only if the mean paired PR-AUC gain is **more than 1 SE** (`src/model_selection.py`). `src/train.py` loads `models/tuned_hyperparameters.json` and uses a model's tuned values only when `adopt` is true and the recorded `baseline_params` still equal the current defaults; the decision and its rationale are stored in `model_metadata.json` → `hyperparameters`. Tuned values are no longer copied into the code by hand.
+
+### Test-Set Evaluation: CIs, Naive Baselines and Lift
+The test split is scored once, at the OOF-chosen threshold (`model_metadata.json` → `test_evaluation`):
+
+- **95% bootstrap CIs** (1,000 resamples) for ROC-AUC, PR-AUC, Brier and expected cost per customer.
+- **Naive policies** on the same customers: contact everyone, contact no one, and the business rule *month-to-month contract and tenure < 12 months*. Each one reports its cost per customer and the model's saving versus it, with a paired bootstrap CI (`cost_saving_vs_baseline`; a CI above 0 means the model is cheaper).
+- **Gains / lift table** for contacting the top 10%, 20% and 30% of scores: precision, share of all churners captured, and lift over the base churn rate.
 
 ### Why This Model?
 - All 6 models performed within 0.6% ROC-AUC of each other → data is highly linearly separable
@@ -210,7 +222,7 @@ The threshold is **chosen on out-of-fold predictions from the training set, neve
 
 1. `oof_ensemble_proba()` in `src/train.py` runs `cross_val_predict` (5-fold stratified) for each ensemble component and averages the probabilities.
 2. `select_decision_threshold()` picks the cost-minimizing cutoff on those OOF probabilities.
-3. `evaluate_at_threshold()` scores the test set **once** at that fixed cutoff, with 95% bootstrap CIs for cost per customer, precision, recall, ROC-AUC and PR-AUC.
+3. `evaluate_at_threshold()` scores the test set **once** at that fixed cutoff, with 95% bootstrap CIs for cost per customer, precision, recall, ROC-AUC, PR-AUC and Brier.
 
 The chosen cutoff is saved as `decision_threshold` in `models/model_metadata.json`, and the OOF and test numbers are saved under `threshold_analysis`. The API reads the cutoff from there, so it always matches the artifacts it was tuned for. `CHURN_THRESHOLD` is only an optional override, and the service logs a warning when it differs from the trained value. Re-run `python -m src.train` to recompute it, and tune `COST_FALSE_NEGATIVE`/`COST_FALSE_POSITIVE` to match actual retention-offer economics.
 
@@ -225,7 +237,12 @@ The chosen cutoff is saved as `decision_threshold` in `models/model_metadata.jso
 `src/risk_bands.py` computes the band cutoffs in `src/train.py` from the same OOF predictions used for the threshold (never the test set), and also stores the OOF score deciles and each band's share and observed OOF churn rate (`risk_bands.oof_band_summary`), as a check that the bands are ordered by actual churn. The old bands were multiples of the threshold (0.5×, 1×, 1.5×), so with a low cost-optimal cutoff most customers landed in "High"/"Very High". The bands and the flag can disagree: with a 5:1 cost ratio the cutoff can sit below the median score, so a "Low"-band customer can still be flagged. Metadata written before `risk_bands` existed falls back to the old rule with a warning until you retrain.
 
 ### Probability Calibration
-Tree ensembles (Gradient Boosting, CatBoost) tend to be overconfident. `src/train.py` fits an isotonic `CalibratedClassifierCV` for both during training and reports the Brier score before/after (`model_metadata.json` → `calibration`) — currently a diagnostic only; the deployed `gradient_boosting.pkl`/`catboost_model.pkl` stay uncalibrated because `app/churn_service.py` builds a SHAP `TreeExplainer` directly from those artifacts.
+Calibration is checked on what is actually served, the **averaged** ensemble probability, using the out-of-fold training predictions (`src/calibration.py`): a 10-bin reliability table, expected calibration error (ECE), max calibration error and Brier score (`model_metadata.json` → `calibration.oof_uncalibrated`; the test-set reliability table is in `test_evaluation.reliability`).
+
+- If the OOF ECE is at most 0.02, the probabilities are served as they are (`calibration.applied: false`). The current ensemble has OOF ECE ≈ 0.012, so no calibrator is used.
+- Otherwise a single Platt calibrator is cross-fitted on the OOF scores and kept only if it lowers the OOF Brier score. It is then applied **after averaging**, both in training (before the threshold and risk bands are chosen) and in `app/churn_service.py`. Platt scaling is monotone, so rankings, ROC-AUC, PR-AUC and gains do not change. SHAP values still explain the averaged, uncalibrated score.
+
+The earlier per-component isotonic calibration (a diagnostic whose models were never deployed) has been removed.
 
 ### SHAP Explanations of the Served Ensemble
 The risk factors returned by `/predict` explain the probability the API actually serves: the weighted soft-voting average of Logistic Regression, Gradient Boosting and CatBoost. `app/explainer.py` computes per-component SHAP values in **probability** space and combines them with the ensemble weights from `model_metadata.json`:
@@ -255,7 +272,7 @@ SHAP values are **attributions of the model's score, not causal effects**: "Cust
 
 Logistic Regression generalizes best (smallest gap, by far), while Random Forest overfits the most (near-perfect train scores, worst test scores) — consistent with its lack of early stopping or strong regularization. The ensemble's gap sits between its components, dragged up mainly by the tree models.
 
-The deployed Logistic Regression uses **L2 (ridge) regularization** (`C=1.0, penalty="l2"`, see `MODEL_CONFIGS` in `src/train.py`) — this hyperparameter pair is logged to `model_metadata.json` → `regularization` on every run. As a separate diagnostic, `l1_feature_selection_report()` fits an **L1 (lasso)** Logistic Regression (`C=1.0`) over the same 35 features for embedded feature selection (`model_metadata.json` → `l1_feature_selection`); it zeroes out 3 of 35 features as redundant: `Partner`, `MonthlyCharges`, `TotalServices` (the latter two are likely correlated with other charge/service-count features — see [Feature Engineering](#data-pipeline)). This does not change the deployed model — it's informational only.
+The deployed Logistic Regression uses **L2 (ridge) regularization** (`solver="liblinear", C=1.0, l1_ratio=0.0`, see `MODEL_CONFIGS` in `src/train.py`; `penalty` is deprecated since scikit-learn 1.8) — this hyperparameter pair is logged to `model_metadata.json` → `regularization` on every run. As a separate diagnostic, `l1_feature_selection_report()` fits an **L1 (lasso)** Logistic Regression (`C=1.0`) over the same 35 features for embedded feature selection (`model_metadata.json` → `l1_feature_selection`); it zeroes out 3 of 35 features as redundant: `Partner`, `MonthlyCharges`, `TotalServices` (the latter two are likely correlated with other charge/service-count features — see [Feature Engineering](#data-pipeline)). This does not change the deployed model — it's informational only.
 
 ---
 

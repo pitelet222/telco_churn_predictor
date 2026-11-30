@@ -18,6 +18,7 @@ import pandas as pd
 from app.explainer import BACKGROUND_FILENAME, EnsembleExplainer, Explanation
 from config import settings
 from log_config import get_logger
+from src.calibration import apply_calibration
 from src.data_preprocessing import FEATURE_COLUMNS, transform_record
 from src.risk_bands import assign_risk_level, legacy_risk_level
 
@@ -273,7 +274,7 @@ def _encode_customer(raw: dict) -> pd.DataFrame:
 # ── Scoring ─────────────────────────────────────────────────────────────────
 def _score(customer_data: dict) -> tuple[float, pd.DataFrame, pd.DataFrame]:
     """Served ensemble P(churn) plus the unscaled and scaled feature rows."""
-    models, scaler, _ = _load_artifacts()
+    models, scaler, metadata = _load_artifacts()
     if scaler is None:
         raise RuntimeError("Scaler failed to load from artifacts")
     features = _encode_customer(customer_data)
@@ -286,6 +287,9 @@ def _score(customer_data: dict) -> tuple[float, pd.DataFrame, pd.DataFrame]:
         weights[name] * m.predict_proba(features_scaled)[0][1]
         for name, m in models.items()
     ))
+    # Single post-averaging calibrator, only if training found one was needed
+    # (model_metadata.json -> calibration.applied; see src/calibration.py).
+    proba = float(apply_calibration(proba, (metadata or {}).get("calibration")))
     return proba, features, features_scaled
 
 

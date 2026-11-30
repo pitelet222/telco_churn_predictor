@@ -11,39 +11,51 @@ Can be run as a script:
 from __future__ import annotations
 
 import json
-import os
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import joblib
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
-from sklearn.calibration import CalibratedClassifierCV
+import xgboost as xgb
+from catboost import CatBoostClassifier
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
-
-import xgboost as xgb
-import lightgbm as lgb
-from catboost import CatBoostClassifier
 from sklearn.utils import ClassifierTags, Tags, TargetTags
 
 from app.explainer import BACKGROUND_FILENAME, BACKGROUND_SIZE, sample_background
+from src.calibration import assess_calibration
 from src.evaluate import (
     compute_overfitting_gap,
     evaluate_at_threshold,
     evaluate_model,
     find_optimal_threshold,
+    gains_table,
     l1_feature_selection_report,
+    month_to_month_short_tenure_rule,
+    naive_baselines,
+    reliability_report,
+)
+from src.model_selection import (
+    DEFAULT_N_REPEATS,
+    adopt_if_gain_exceeds_se,
+    cv_fold_scores,
+    factory_from_config,
+    repeated_cv,
+    summarize_fold_scores,
 )
 from src.risk_bands import compute_risk_bands
 
 # catboost 1.2.8 predates scikit-learn's __sklearn_tags__ API (sklearn >= 1.6),
-# so is_classifier(CatBoostClassifier()) fails with AttributeError. This is
-# needed for CalibratedClassifierCV (see calibrate_models) to accept CatBoost.
+# so is_classifier(CatBoostClassifier()) fails with AttributeError. sklearn's
+# scorers and cross-validation helpers (src/tune.py, src/model_selection.py)
+# call it, so CatBoost gets minimal classifier tags here.
 if not hasattr(CatBoostClassifier, "__sklearn_tags__"):
     CatBoostClassifier.__sklearn_tags__ = lambda self: Tags(
         estimator_type="classifier",
@@ -62,15 +74,20 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_PATH = settings.DATA_PATH
 MODELS_DIR = settings.MODELS_DIR
 
-# ── Default hyper-parameters (same as notebook 04) ───────────────────────────
+# ── Default hyper-parameters ─────────────────────────────────────────────────
+# These are the *defaults*. Tuned values live in models/tuned_hyperparameters.json
+# (written by src/tune.py) and replace a model's defaults only when the tuning
+# run marked them ``adopt`` (paired repeated-CV gain > 1 SE); see
+# load_tuned_configs().
 MODEL_CONFIGS: dict[str, tuple] = {
     "Logistic Regression": (
         LogisticRegression,
-        # L2 (ridge) regularization: shrinks coefficients without zeroing them
-        # out. C is the inverse regularization strength (lower C → stronger
-        # regularization). See l1_feature_selection_report() in
-        # src/evaluate.py for an L1-based feature-selection diagnostic.
-        {"random_state": 42, "max_iter": 1000, "n_jobs": -1, "C": 1.0, "penalty": "l2"},
+        # liblinear in training *and* tuning, so tuned C / l1_ratio transfer
+        # unchanged. l1_ratio=0.0 is L2 (ridge): shrinks coefficients without
+        # zeroing them out (``penalty`` is deprecated since sklearn 1.8).
+        # C is the inverse regularization strength. See
+        # l1_feature_selection_report() in src/evaluate.py for an L1 diagnostic.
+        {"solver": "liblinear", "C": 1.0, "l1_ratio": 0.0, "max_iter": 1000, "random_state": 42},
     ),
     "Random Forest": (
         RandomForestClassifier,
@@ -78,11 +95,7 @@ MODEL_CONFIGS: dict[str, tuple] = {
     ),
     "Gradient Boosting": (
         GradientBoostingClassifier,
-        # Tuned via src/tune.py (Optuna, 30 trials, 5-fold CV PR-AUC):
-        # 0.6576 -> 0.6684. More regularized than the prior defaults
-        # (fewer/shallower trees, subsampling, larger leaves).
-        {"n_estimators": 50, "max_depth": 4, "learning_rate": 0.0888,
-         "subsample": 0.8656, "min_samples_leaf": 28,
+        {"n_estimators": 100, "max_depth": 5, "learning_rate": 0.1,
          "random_state": 42, "n_iter_no_change": 10},
     ),
     "XGBoost": (
@@ -97,22 +110,17 @@ MODEL_CONFIGS: dict[str, tuple] = {
     ),
     "CatBoost": (
         CatBoostClassifier,
-        # Tuned via src/tune.py (Optuna, 30 trials, 5-fold CV PR-AUC):
-        # 0.6651 -> 0.6707. More iterations but shallower trees and
-        # stronger L2 than the prior defaults.
-        {"iterations": 220, "depth": 3, "learning_rate": 0.0366,
-         "l2_leaf_reg": 8.0883, "random_state": 42, "verbose": False,
-         "allow_writing_files": False},
+        {"iterations": 100, "depth": 5, "learning_rate": 0.1,
+         "random_state": 42, "verbose": False, "allow_writing_files": False},
     ),
 }
 
-# Models selected for the soft-voting ensemble (top 3 by ROC-AUC)
+# Components of the served soft-voting ensemble (app/churn_service.py loads
+# exactly these three artifacts). The training pipeline reports, on train-only
+# repeated CV, how they and the ensemble compare with every other model.
 ENSEMBLE_COMPONENTS = ["Logistic Regression", "Gradient Boosting", "CatBoost"]
 
-# Tree ensembles tend to be overconfident; calibrate their probabilities with
-# isotonic regression before they feed the soft-voting ensemble, the API, and
-# the LLM advisor. Logistic Regression is already well-calibrated by design.
-CALIBRATED_COMPONENTS = ["Gradient Boosting", "CatBoost"]
+TUNED_PARAMS_FILENAME = "tuned_hyperparameters.json"
 
 
 # ── Core functions ───────────────────────────────────────────────────────────
@@ -154,14 +162,15 @@ def train_single_model(
     name: str,
     X_train: pd.DataFrame,
     y_train: pd.Series,
+    model_configs: dict[str, tuple] | None = None,
 ) -> tuple:
-    """Instantiate and fit a single model from MODEL_CONFIGS.
+    """Instantiate and fit a single model from ``model_configs`` (default MODEL_CONFIGS).
 
     Returns
     -------
     (fitted_model, training_time_seconds)
     """
-    cls, params = MODEL_CONFIGS[name]
+    cls, params = (model_configs if model_configs is not None else MODEL_CONFIGS)[name]
     model = cls(**params)
     start = time.time()
     model.fit(X_train, y_train)
@@ -172,55 +181,84 @@ def train_single_model(
 def train_all_models(
     X_train: pd.DataFrame,
     y_train: pd.Series,
+    model_configs: dict[str, tuple] | None = None,
 ) -> dict[str, tuple]:
-    """Train every model in MODEL_CONFIGS.
+    """Train every model in ``model_configs`` (default MODEL_CONFIGS).
 
     Returns
     -------
     dict  {model_name: (fitted_model, train_time)}
     """
+    configs = model_configs if model_configs is not None else MODEL_CONFIGS
     trained = {}
-    for name in MODEL_CONFIGS:
+    for name in configs:
         logger.info("Training %s...", name)
-        model, elapsed = train_single_model(name, X_train, y_train)
+        model, elapsed = train_single_model(name, X_train, y_train, configs)
         logger.info("Trained %s in %.2fs", name, elapsed)
         trained[name] = (model, elapsed)
     return trained
 
 
-def calibrate_models(
-    trained: dict[str, tuple],
-    X_train: pd.DataFrame,
-    y_train: pd.Series,
-    X_test: pd.DataFrame,
-    y_test: pd.Series,
-    names: list[str] = CALIBRATED_COMPONENTS,
-) -> tuple[dict[str, tuple], dict[str, dict[str, float]]]:
-    """Calibrate probability outputs of tree ensembles with isotonic regression.
+def load_tuned_configs(
+    path: Path | None = None,
+    base_configs: dict[str, tuple] | None = None,
+) -> tuple[dict[str, tuple], dict[str, Any]]:
+    """Merge adopted tuned parameters from src/tune.py into the default configs.
 
-    Returns a copy of ``trained`` where each model in ``names`` is replaced
-    by a ``CalibratedClassifierCV`` (5-fold isotonic), plus a report of the
-    Brier score before/after calibration for each calibrated model.
+    A model's tuned ``best_params`` are used only if the tuning run marked
+    them ``adopt`` (paired repeated-CV PR-AUC gain > 1 SE, see src/tune.py)
+    *and* the ``baseline_params`` it compared against equal the model's
+    current defaults (otherwise the decision is stale). Every other model
+    keeps its defaults.
+
+    Returns
+    -------
+    (configs, report) where ``report["models"][name]`` holds ``adopted`` and
+    the ``rationale`` (recorded in model_metadata.json).
     """
-    calibrated = dict(trained)
-    report: dict[str, dict[str, float]] = {}
+    base = base_configs if base_configs is not None else MODEL_CONFIGS
+    path = Path(path) if path is not None else MODELS_DIR / TUNED_PARAMS_FILENAME
+    configs = dict(base)
+    report: dict[str, Any] = {"source": path.name, "rule": "adopt tuned params only if paired "
+                              "repeated-CV PR-AUC gain > 1 SE", "models": {}}
+    if not path.exists():
+        report["note"] = "no tuning results found: all models use their defaults"
+        return configs, report
 
-    for name in names:
-        raw_model, train_time = trained[name]
-        brier_before = brier_score_loss(y_test, raw_model.predict_proba(X_test)[:, 1])
+    with open(path) as f:
+        tuned = json.load(f)
 
-        cls, params = MODEL_CONFIGS[name]
-        calibrated_model = CalibratedClassifierCV(cls(**params), method="isotonic", cv=5)
-        calibrated_model.fit(X_train, y_train)
-        brier_after = brier_score_loss(y_test, calibrated_model.predict_proba(X_test)[:, 1])
-
-        calibrated[name] = (calibrated_model, train_time)
-        report[name] = {"brier_before": float(brier_before), "brier_after": float(brier_after)}
-        logger.info(
-            "Calibrated %s — Brier %.4f -> %.4f", name, brier_before, brier_after
-        )
-
-    return calibrated, report
+    for name, result in tuned.items():
+        if name not in base:
+            continue
+        cls, defaults = base[name]
+        selection = result.get("selection") or {}
+        entry: dict[str, Any] = {
+            "adopted": False,
+            "tuned_overrides": result.get("tuned_overrides"),
+            "selection_cv": selection.get("cv"),
+            "gain_mean": selection.get("gain_mean"),
+            "gain_se": selection.get("gain_se"),
+        }
+        if "selection" not in result or "adopt" not in result:
+            entry["rationale"] = (
+                "kept defaults: tuning result predates repeated-CV selection; "
+                "re-run python -m src.tune"
+            )
+        elif result.get("baseline_params") != defaults:
+            entry["rationale"] = (
+                "kept defaults: tuning compared against different default parameters "
+                "(stale result); re-run python -m src.tune"
+            )
+        elif result["adopt"]:
+            configs[name] = (cls, {**defaults, **result["best_params"]})
+            entry["adopted"] = True
+            entry["rationale"] = selection.get("rationale", "adopted")
+        else:
+            entry["rationale"] = selection.get("rationale", "kept defaults")
+        report["models"][name] = entry
+        logger.info("Tuned params for %s: %s", name, entry["rationale"])
+    return configs, report
 
 
 def ensemble_predict_proba(
@@ -280,30 +318,79 @@ def select_decision_threshold(
 
 
 def cross_validate_ensemble(
-    models: dict,
     X: pd.DataFrame,
     y: pd.Series,
+    component_names: list[str] = ENSEMBLE_COMPONENTS,
+    model_configs: dict[str, tuple] | None = None,
+    cv: Any | None = None,
+) -> dict[str, list[float]]:
+    """Per-fold ROC-AUC / PR-AUC / Brier of the soft-voting ensemble.
+
+    Components are refit from their configs on every training fold of
+    ``cv`` (default: repeated stratified 5 x 3 on ``settings.RANDOM_STATE``).
+    """
+    configs = model_configs if model_configs is not None else MODEL_CONFIGS
+    if cv is None:
+        cv = repeated_cv(
+            n_splits=settings.CV_FOLDS, n_repeats=DEFAULT_N_REPEATS,
+            random_state=settings.RANDOM_STATE,
+        )
+    factories = [factory_from_config(*configs[name]) for name in component_names]
+    return cv_fold_scores(factories, X, y, cv)
+
+
+def compare_models_cv(
+    X: pd.DataFrame,
+    y: pd.Series,
+    model_configs: dict[str, tuple] | None = None,
+    component_names: list[str] = ENSEMBLE_COMPONENTS,
     n_splits: int = settings.CV_FOLDS,
-) -> np.ndarray:
-    """5-fold stratified CV on the soft-voting ensemble."""
-    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=settings.RANDOM_STATE)
-    scores = []
-    for train_idx, val_idx in cv.split(X, y):
-        X_cv_train, X_cv_val = X.iloc[train_idx], X.iloc[val_idx]
-        y_cv_train, y_cv_val = y.iloc[train_idx], y.iloc[val_idx]
+    n_repeats: int = DEFAULT_N_REPEATS,
+    random_state: int = settings.RANDOM_STATE,
+) -> tuple[dict[str, Any], dict[str, dict[str, list[float]]]]:
+    """Train-only model comparison on shared repeated stratified folds.
 
-        # Re-fit ensemble components on CV fold
-        fold_models = {}
-        for name in ENSEMBLE_COMPONENTS:
-            cls, params = MODEL_CONFIGS[name]
-            m = cls(**params)
-            m.fit(X_cv_train, y_cv_train)
-            fold_models[name] = (m, 0)
+    Every model in ``model_configs`` and the soft-voting ensemble of
+    ``component_names`` are scored on the *same* RepeatedStratifiedKFold
+    folds and summarized as mean +/- SD per metric. The ensemble is compared
+    with the best single model by paired per-fold PR-AUC difference:
+    ``ensemble_beats_best_single`` is True only if its gain exceeds 1 SE.
+    The test set is never used.
 
-        proba = ensemble_predict_proba(fold_models, X_cv_val)
-        scores.append(roc_auc_score(y_cv_val, proba))
+    Returns
+    -------
+    (report, fold_scores) - ``fold_scores[name][metric]`` is the per-fold list.
+    """
+    configs = model_configs if model_configs is not None else MODEL_CONFIGS
+    cv = repeated_cv(n_splits=n_splits, n_repeats=n_repeats, random_state=random_state)
+    fold_scores: dict[str, dict[str, list[float]]] = {}
+    for name, (cls, params) in configs.items():
+        logger.info("Repeated CV: %s...", name)
+        fold_scores[name] = cv_fold_scores(factory_from_config(cls, params), X, y, cv)
+    logger.info("Repeated CV: ensemble (%s)...", ", ".join(component_names))
+    fold_scores["Ensemble"] = cross_validate_ensemble(X, y, component_names, configs, cv)
 
-    return np.array(scores)
+    summary = {name: summarize_fold_scores(scores) for name, scores in fold_scores.items()}
+    best_single = max(configs, key=lambda n: summary[n]["pr_auc"]["mean"])
+    ens_vs_best = adopt_if_gain_exceeds_se(
+        fold_scores[best_single]["pr_auc"], fold_scores["Ensemble"]["pr_auc"],
+    )
+    report = {
+        "cv": f"RepeatedStratifiedKFold({n_splits} folds x {n_repeats} repeats, "
+              f"random_state={random_state}) on the training set",
+        "primary_metric": "pr_auc",
+        "models": summary,
+        "ranking_by_pr_auc": sorted(summary, key=lambda n: summary[n]["pr_auc"]["mean"], reverse=True),
+        "best_single_model": best_single,
+        "ensemble_components": list(component_names),
+        "ensemble_vs_best_single": {
+            "metric": "pr_auc",
+            "gain_mean": ens_vs_best["gain_mean"],
+            "gain_se": ens_vs_best["gain_se"],
+            "ensemble_beats_best_single_by_1se": ens_vs_best["adopt"],
+        },
+    }
+    return report, fold_scores
 
 
 # ── Persistence ──────────────────────────────────────────────────────────────
@@ -326,7 +413,7 @@ def save_artifacts(
     models: dict,
     scaler: StandardScaler,
     ensemble_metrics: dict,
-    cv_scores: np.ndarray,
+    cv_summary: dict,
     X_train: pd.DataFrame,
     X_test: pd.DataFrame,
     calibration_report: dict | None = None,
@@ -337,6 +424,9 @@ def save_artifacts(
     output_dir: Path = MODELS_DIR,
     decision_threshold: float | None = None,
     risk_bands: dict | None = None,
+    model_selection: dict | None = None,
+    hyperparameters: dict | None = None,
+    test_evaluation: dict | None = None,
 ) -> None:
     """Save ensemble component models, scaler, and metadata to disk.
 
@@ -345,7 +435,11 @@ def save_artifacts(
     ``model_metadata.json`` so the deployed cutoff always matches the
     artifacts it was tuned for. ``risk_bands`` holds the out-of-fold score
     quantile cutoffs that serving uses for ``risk_level``
-    (see src/risk_bands.py).
+    (see src/risk_bands.py). ``calibration_report`` is the OOF calibration
+    assessment (src/calibration.py); when ``applied`` is True serving maps
+    the averaged probability through ``calibration["params"]``.
+    ``cv_summary`` is the ensemble's repeated-CV summary
+    (``summarize_fold_scores``) on the training set.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -376,11 +470,17 @@ def save_artifacts(
         "voting_method": "soft (probability averaging)",
         "calibration": calibration_report or {},
         **ensemble_metrics,
-        "cv_roc_auc_mean": float(cv_scores.mean()),
-        "cv_roc_auc_std": float(cv_scores.std()),
+        "cv_roc_auc_mean": cv_summary["roc_auc"]["mean"],
+        "cv_roc_auc_std": cv_summary["roc_auc"]["sd"],
+        "cv_pr_auc_mean": cv_summary["pr_auc"]["mean"],
+        "cv_pr_auc_std": cv_summary["pr_auc"]["sd"],
+        "cv_ensemble": cv_summary,
         "decision_threshold": decision_threshold,
         "risk_bands": risk_bands or {},
         "threshold_analysis": threshold_analysis or {},
+        "test_evaluation": test_evaluation or {},
+        "model_selection": model_selection or {},
+        "hyperparameters": hyperparameters or {},
         "regularization": regularization or {},
         "l1_feature_selection": l1_feature_selection or {},
         "per_model_train_test_gap": per_model_gaps or {},
@@ -396,7 +496,10 @@ def save_artifacts(
         },
         "target_variable": "Churn",
         "training_date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "notes": "Ensemble selected over individual models due to marginally better generalization",
+        "notes": (
+            "Components and hyperparameters are compared on train-only repeated CV "
+            "(model_selection, hyperparameters); the test set is scored once (test_evaluation)."
+        ),
     }
     with open(output_dir / "model_metadata.json", "w") as f:
         json.dump(metadata, f, indent=4)
@@ -405,8 +508,27 @@ def save_artifacts(
 
 # ── Main entry point ─────────────────────────────────────────────────────────
 
-def run_training_pipeline() -> None:
-    """Execute the full training pipeline end-to-end."""
+def _log_cv_table(report: dict[str, Any]) -> None:
+    rows = [
+        {
+            "Model": name,
+            **{
+                metric.upper(): f"{s['mean']:.4f} ± {s['sd']:.4f}"
+                for metric, s in summary.items()
+            },
+        }
+        for name, summary in ((n, report["models"][n]) for n in report["ranking_by_pr_auc"])
+    ]
+    logger.info("Train-only %s (mean ± SD):\n%s", report["cv"], pd.DataFrame(rows).to_string(index=False))
+
+
+def run_training_pipeline(tuned_params_path: Path | None = None) -> None:
+    """Execute the full training pipeline end-to-end.
+
+    Everything that *chooses* something (hyperparameters, threshold,
+    calibration, risk bands) uses the training split only: repeated CV or
+    out-of-fold predictions. The test split is scored once, at the end.
+    """
     logger.info("=" * 70)
     logger.info("TELCO CHURN – TRAINING PIPELINE")
     logger.info("=" * 70)
@@ -421,42 +543,69 @@ def run_training_pipeline() -> None:
     X_train, X_test, y_train, y_test, scaler = split_and_scale(X, y)
     logger.info("Train: %d | Test: %d", len(X_train), len(X_test))
 
-    # 3. Train all models
-    logger.info("Training models...")
-    trained = train_all_models(X_train, y_train)
+    # 3. Hyperparameters: defaults, unless src/tune.py adopted tuned values
+    configs, hyperparameters = load_tuned_configs(tuned_params_path)
+    hyperparameters["final_params"] = {
+        name: configs[name][1] for name in ENSEMBLE_COMPONENTS
+    }
 
-    # 4. Evaluate each model (test metrics + train-test gap for overfitting)
-    logger.info("Evaluating models...")
+    # 4. Train-only model comparison (repeated stratified CV, mean ± SD)
+    logger.info("Comparing models on train-only repeated CV...")
+    model_selection, _ = compare_models_cv(X_train, y_train, configs)
+    _log_cv_table(model_selection)
+    evs = model_selection["ensemble_vs_best_single"]
+    logger.info(
+        "Ensemble vs best single (%s): PR-AUC gain %+.4f (SE %.4f) — %s",
+        model_selection["best_single_model"], evs["gain_mean"], evs["gain_se"],
+        "beats it by > 1 SE" if evs["ensemble_beats_best_single_by_1se"] else "within 1 SE",
+    )
+    cv_summary = model_selection["models"]["Ensemble"]
+
+    # 5. Fit every model on the full training split
+    logger.info("Training models...")
+    trained = train_all_models(X_train, y_train, configs)
+
+    # Per-model test metrics and train-test gaps are reported for reference
+    # only; nothing is selected on them.
     results = []
     gap_reports = {}
     for name, (model, train_time) in trained.items():
         metrics = evaluate_model(model, X_test, y_test)
         gap = compute_overfitting_gap(model, X_train, y_train, X_test, y_test)
         gap_reports[name] = gap
-        result = {
-            **metrics,
+        results.append({
             "Model": name,
+            **metrics,
             "Training Time": train_time,
             "ROC-AUC Gap": gap["roc_auc_gap"],
             "PR-AUC Gap": gap["pr_auc_gap"],
-        }
-        results.append(result)
+        })
+    logger.info(
+        "Per-model test metrics (reporting only, ordered by train CV PR-AUC):\n%s",
+        pd.DataFrame(results).set_index("Model")
+        .loc[[n for n in model_selection["ranking_by_pr_auc"] if n in trained]]
+        .to_string(),
+    )
 
-    results_df = pd.DataFrame(results).sort_values("PR-AUC", ascending=False)
-    logger.info("Model comparison:\n%s", results_df.to_string(index=False))
-
-    # 5. Calibration analysis (isotonic regression) — reported, not yet deployed.
-    # The saved gradient_boosting.pkl / catboost_model.pkl stay uncalibrated
-    # because app/churn_service.py builds a shap.TreeExplainer directly from
-    # these artifacts, which requires the raw tree estimator.
-    logger.info("Checking calibration of %s...", ", ".join(CALIBRATED_COMPONENTS))
-    _, calibration_report = calibrate_models(trained, X_train, y_train, X_test, y_test)
-
-    # 6. Decision threshold — chosen on out-of-fold TRAIN predictions so the
-    # test set below is only used once, for reporting.
+    # 6. Out-of-fold ensemble predictions on train: calibration check,
+    # decision threshold and risk bands all come from these.
     cost_fn, cost_fp = settings.COST_FALSE_NEGATIVE, settings.COST_FALSE_POSITIVE
     logger.info("Building out-of-fold ensemble predictions (%d-fold)...", settings.CV_FOLDS)
-    oof_proba = oof_ensemble_proba(X_train, y_train)
+    oof_raw = oof_ensemble_proba(X_train, y_train, model_configs=configs)
+
+    # 6a. Calibration: one post-averaging calibrator, only if OOF ECE needs it
+    calibration_report, calibrator = assess_calibration(
+        y_train, oof_raw, random_state=settings.RANDOM_STATE,
+    )
+    logger.info("Calibration: %s", calibration_report["reason"])
+
+    def served_proba(models: dict, X_: pd.DataFrame) -> np.ndarray:
+        p = ensemble_predict_proba(models, X_)
+        return calibrator.transform(p) if calibrator is not None else p
+
+    oof_proba = calibrator.transform(oof_raw) if calibrator is not None else oof_raw
+
+    # 6b. Decision threshold
     oof_selection = select_decision_threshold(y_train, oof_proba, cost_fn=cost_fn, cost_fp=cost_fp)
     decision_threshold = oof_selection["threshold"]
     logger.info(
@@ -466,7 +615,7 @@ def run_training_pipeline() -> None:
         oof_selection["precision"], oof_selection["recall"], oof_selection["cost_per_customer"],
     )
 
-    # Risk bands: relative score bands from the same OOF predictions. They
+    # 6c. Risk bands: relative score bands from the same OOF predictions. They
     # are descriptive (rank of the score); the retention decision stays at
     # decision_threshold.
     risk_bands = compute_risk_bands(oof_proba, y_train)
@@ -477,18 +626,56 @@ def run_training_pipeline() -> None:
 
     # 7. Ensemble evaluation on the held-out test set, at the fixed threshold
     logger.info("Evaluating ensemble on test at threshold %.2f...", decision_threshold)
-    proba_ensemble = ensemble_predict_proba(trained, X_test)
-    proba_ensemble_train = ensemble_predict_proba(trained, X_train)
+    proba_ensemble = served_proba(trained, X_test)
+    proba_ensemble_train = served_proba(trained, X_train)
     test_at_threshold = evaluate_at_threshold(
         y_test, proba_ensemble, decision_threshold,
         cost_fn=cost_fn, cost_fp=cost_fp, random_state=settings.RANDOM_STATE,
     )
-    cost_ci = test_at_threshold["ci"]["cost_per_customer"]
-    logger.info(
-        "Test @ %.2f — precision=%.4f, recall=%.4f, cost/customer=%.4f (95%% CI %.4f-%.4f)",
-        decision_threshold, test_at_threshold["precision"], test_at_threshold["recall"],
-        test_at_threshold["cost_per_customer"], cost_ci["ci_low"], cost_ci["ci_high"],
+    ci = test_at_threshold["ci"]
+    for metric in ("roc_auc", "pr_auc", "brier", "cost_per_customer"):
+        logger.info(
+            "Test %s: %.4f (95%% bootstrap CI %.4f-%.4f)",
+            metric, ci[metric]["estimate"], ci[metric]["ci_low"], ci[metric]["ci_high"],
+        )
+
+    # 7a. Naive baselines on the same test customers (paired bootstrap savings)
+    # The business rule needs the unscaled tenure / Contract columns.
+    try:
+        rule_contact = month_to_month_short_tenure_rule(X.loc[X_test.index])
+    except KeyError as exc:
+        logger.warning("Skipping the month-to-month & tenure<12 baseline: %s", exc)
+        rule_contact = None
+    baselines = naive_baselines(
+        y_test, (proba_ensemble >= decision_threshold).astype(int),
+        rule_contact=rule_contact,
+        cost_fn=cost_fn, cost_fp=cost_fp, random_state=settings.RANDOM_STATE,
     )
+    for name in ("contact_all", "contact_none", "m2m_tenure_lt_12"):
+        if name not in baselines:
+            continue
+        b = baselines[name]
+        sv = b["cost_saving_vs_baseline"]
+        logger.info(
+            "Baseline %-17s cost/customer %.4f | model saves %.4f (95%% CI %.4f-%.4f)",
+            name, b["cost_per_customer"], sv["estimate"], sv["ci_low"], sv["ci_high"],
+        )
+
+    # 7b. Gains / lift at the top 10/20/30% of scores
+    gains = gains_table(y_test, proba_ensemble, fractions=(0.1, 0.2, 0.3))
+    for row in gains:
+        logger.info(
+            "Top %2d%%: precision %.3f, captures %.1f%% of churners, lift %.2f",
+            round(row["fraction"] * 100), row["precision"], 100 * row["capture_rate"], row["lift"],
+        )
+
+    test_evaluation = {
+        "note": "held-out test set, scored once; CIs are 95% percentile bootstrap (1000 resamples)",
+        "bootstrap_ci": {m: ci[m] for m in ("roc_auc", "pr_auc", "brier", "cost_per_customer")},
+        "naive_baselines": baselines,
+        "gains": gains,
+        "reliability": reliability_report(y_test, proba_ensemble),
+    }
 
     ensemble_train_roc_auc = float(roc_auc_score(y_train, proba_ensemble_train))
     ensemble_train_pr_auc = float(average_precision_score(y_train, proba_ensemble_train))
@@ -533,13 +720,8 @@ def run_training_pipeline() -> None:
             settings.CHURN_THRESHOLD, decision_threshold,
         )
 
-    # 8. Cross-validation
-    logger.info("Cross-validating ensemble (%d-fold)...", settings.CV_FOLDS)
-    cv_scores = cross_validate_ensemble(trained, X_train, y_train)
-    logger.info("CV ROC-AUC: %.4f ± %.4f", cv_scores.mean(), cv_scores.std())
-
-    # 9. L1 feature-selection diagnostic (separate from the deployed L2 model)
-    lr_params = MODEL_CONFIGS["Logistic Regression"][1]
+    # 8. L1 feature-selection diagnostic (separate from the deployed model)
+    lr_params = configs["Logistic Regression"][1]
     l1_report = l1_feature_selection_report(
         X_train, y_train, C=lr_params.get("C", 1.0), random_state=settings.RANDOM_STATE
     )
@@ -552,19 +734,21 @@ def run_training_pipeline() -> None:
 
     regularization = {
         "Logistic Regression": {
+            "solver": lr_params.get("solver"),
             "C": lr_params.get("C", 1.0),
-            "penalty": lr_params.get("penalty", "l2"),
+            "l1_ratio": lr_params.get("l1_ratio", 0.0),
         }
     }
 
-    # 10. Save
+    # 9. Save
     logger.info("Saving artifacts...")
     save_artifacts(
-        trained, scaler, ensemble_metrics, cv_scores, X_train, X_test,
+        trained, scaler, ensemble_metrics, cv_summary, X_train, X_test,
         calibration_report=calibration_report, threshold_analysis=threshold_analysis,
         regularization=regularization, l1_feature_selection=l1_report,
         per_model_gaps=gap_reports, decision_threshold=decision_threshold,
-        risk_bands=risk_bands,
+        risk_bands=risk_bands, model_selection=model_selection,
+        hyperparameters=hyperparameters, test_evaluation=test_evaluation,
     )
 
     logger.info("=" * 70)
