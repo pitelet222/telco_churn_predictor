@@ -93,11 +93,10 @@ telco-churn-prediction/
 │   └── tableau/                  # Tableau-ready export
 │
 ├── models/                       # Trained model artifacts
-│   ├── logistic_regression.pkl
-│   ├── gradient_boosting.pkl
-│   ├── catboost_model.pkl
-│   ├── scaler.pkl                # StandardScaler (fitted on training data)
-│   └── model_metadata.json       # Performance metrics & model info
+│   ├── model_bundle.joblib       # Versioned bundle: LR (scaler+clf), GB, CatBoost pipelines,
+│   │                             #   feature names, threshold, risk bands, calibration,
+│   │                             #   SHAP background, lineage (model_version, git/data SHA, libs)
+│   └── model_metadata.json       # Human-readable sidecar: metrics, decisions & the same lineage
 │
 ├── notebooks/
 │   ├── 01_data_understanding.ipynb   # Initial data exploration
@@ -250,7 +249,7 @@ The risk factors returned by `/predict` explain the probability the API actually
 - Gradient Boosting and CatBoost: `shap.TreeExplainer(model_output="probability", feature_perturbation="interventional")` against a background set (exact).
 - Logistic Regression: interventional SHAP of `sigmoid(log-odds)`, estimated with vectorised, fixed-seed antithetic permutation sampling (exactly additive, deterministic, error of a few tenths of a percentage point). `LinearExplainer` alone would only explain the log-odds.
 
-For every prediction, `base_value + sum(SHAP values) = served churn probability`, where `base_value` is the ensemble's mean probability over the background set, so each factor is reported in **percentage points of churn probability**. The background is 100 scaled training rows, sampled with `RANDOM_STATE` and saved by `src/train.py` as `models/shap_background.csv`. The explainer is built once at API startup and takes a few tens of milliseconds per request. If shap cannot be loaded, `/predict` falls back to the manual EDA rules (`risk_source: "manual"`).
+For every prediction, `base_value + sum(SHAP values) = served churn probability`, where `base_value` is the ensemble's mean probability over the background set, so each factor is reported in **percentage points of churn probability**. The background is 100 unscaled training rows, sampled with `RANDOM_STATE` and stored in `models/model_bundle.joblib`; each component pipeline's own preprocessing (the Logistic Regression scaler) is applied to the background and the request before its final estimator is explained. The explainer is built once at API startup and takes a few tens of milliseconds per request. If shap cannot be loaded, `/predict` falls back to the manual EDA rules (`risk_source: "manual"`).
 
 SHAP values are **attributions of the model's score, not causal effects**: "Customer tenure: 3 months, +18 pp" means the model associates that value with a higher score for this customer relative to the background average, not that this customer's churn would drop by 18 points if something changed.
 
@@ -325,7 +324,7 @@ A **FastAPI REST service** that exposes the churn prediction model over HTTP, al
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/health` | Liveness probe — returns `{"status": "ok", "version": "1.0.0"}` |
+| `GET` | `/health` | Liveness probe — returns `{"status": "ok", "version": "1.0.0", "model_version": "..."}` (`"degraded"` with `model_version: null` if the model bundle cannot be loaded) |
 | `GET` | `/model/metadata` | Training metrics, model components, and training date |
 | `POST` | `/predict` | Accepts a customer profile, returns churn probability + risk band + retention flag + SHAP factors + model what-if (not causal) |
 | `POST` | `/advice` | Runs prediction + calls GPT for personalised retention strategies |
@@ -333,19 +332,19 @@ A **FastAPI REST service** that exposes the churn prediction model over HTTP, al
 ### Architecture
 ```
 Client (any app) → POST /predict → schemas.py validates input
-     → churn_service.py encodes + scales + 3-model ensemble → PredictionResponse
+     → churn_service.py encodes + 3-pipeline ensemble (model_bundle.joblib) → PredictionResponse (incl. model_version)
 
 Client → POST /advice → prediction step above
      → llm_client.py sends context to GPT → AdviceResponse (prediction + advice)
 ```
 
 ### Key Design Decisions
-- **Model preloading**: Artifacts load at startup (lifespan handler), so the first request isn't slow
+- **Model preloading**: The model bundle loads at startup (lifespan handler), so the first request isn't slow; its feature names are checked against the serving schema and library version drift is logged as a warning
 - **No logic duplication**: Routers call the same `predict_churn()` and `get_retention_advice()` used by Streamlit
 - **Async /advice**: The advice endpoint uses `AsyncOpenAI` for non-blocking LLM calls under load
 - **API key auth**: Optional `X-API-Key` header middleware — activated when `API_KEY` is set in environment
-- **Strict validation**: `Literal` types reject invalid inputs before they reach the model (e.g., `"Contract": "Weekly"` → 422)
-- **Structured errors**: 422 for validation, 500 for model failures, 502 for LLM failures
+- **Strict validation**: `Literal` types reject invalid inputs before they reach the model (e.g., `"Contract": "Weekly"` → 422), and a `model_validator` rejects profiles the training data never contains: `MultipleLines` must be `"No phone service"` exactly when `PhoneService` is `"No"`, the six internet add-ons must be `"No internet service"` exactly when `InternetService` is `"No"`, and `TotalCharges` must lie within 0.5x–2x `MonthlyCharges × tenure` (at most 2x `MonthlyCharges` when tenure is 0)
+- **Structured errors**: 422 for validation, 500 for model failures, 502 for LLM failures; 5xx bodies are generic and the details only go to the log
 - **CORS with production warning**: `API_CORS_ORIGINS=["*"]` by default; logs a warning if left open in production
 - **Interactive docs**: Auto-generated Swagger UI at `/docs`
 
@@ -503,7 +502,7 @@ docker compose up --build -d
 
 # Check it's running
 curl http://localhost:8000/health
-# → {"status": "ok", "version": "1.0.0"}
+# → {"status": "ok", "version": "1.0.0", "model_version": "20261130.114133-70dba9f8"}
 
 # Stop
 docker compose down
