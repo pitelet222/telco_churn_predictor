@@ -5,6 +5,7 @@ Run from project root:
     venv/Scripts/python.exe scripts/export_tableau_data.py
 """
 
+import json
 import os
 import sys
 
@@ -55,12 +56,19 @@ lr = joblib.load("models/logistic_regression.pkl")
 gb = joblib.load("models/gradient_boosting.pkl")
 cb = joblib.load("models/catboost_model.pkl")
 
-# Soft-voting probability
+# Soft-voting probability, then the same post-averaging calibrator as serving
+# (a no-op unless model_metadata.json -> calibration.applied is true).
+from src.calibration import apply_calibration
+
+with open("models/model_metadata.json") as f:
+    calibration = json.load(f).get("calibration")
+
 proba = np.mean([
     lr.predict_proba(X_scaled)[:, 1],
     gb.predict_proba(X_scaled)[:, 1],
     cb.predict_proba(X_scaled)[:, 1],
 ], axis=0)
+proba = apply_calibration(proba, calibration)
 
 raw["Churn_Probability"] = proba
 raw["Predicted_Risk"] = pd.cut(
