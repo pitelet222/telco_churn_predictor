@@ -51,14 +51,14 @@ class TestResolveDecisionThreshold:
 class TestGetDecisionThreshold:
     def test_reads_from_loaded_metadata(self, monkeypatch):
         meta = {"decision_threshold": 0.31}
-        monkeypatch.setattr(svc, "_load_artifacts", lambda: ({}, None, meta))
+        monkeypatch.setattr(svc, "get_bundle", lambda: {"metadata": meta})
         monkeypatch.setattr(svc, "_threshold_cache", None)
         monkeypatch.setattr(settings, "CHURN_THRESHOLD", None)
         assert get_decision_threshold() == 0.31
 
     def test_env_override_applies(self, monkeypatch):
         meta = {"decision_threshold": 0.31}
-        monkeypatch.setattr(svc, "_load_artifacts", lambda: ({}, None, meta))
+        monkeypatch.setattr(svc, "get_bundle", lambda: {"metadata": meta})
         monkeypatch.setattr(svc, "_threshold_cache", None)
         monkeypatch.setattr(settings, "CHURN_THRESHOLD", 0.5)
         assert get_decision_threshold() == 0.5

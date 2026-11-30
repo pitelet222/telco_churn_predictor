@@ -34,6 +34,8 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 # ── Single-model evaluation ─────────────────────────────────────────────────
 
@@ -590,12 +592,17 @@ def l1_feature_selection_report(
     dict with keys: C, n_features_total, n_features_selected,
     selected_features, zeroed_features
     """
-    model = LogisticRegression(
-        l1_ratio=1.0, solver="liblinear", C=C, max_iter=1000, random_state=random_state,
-    )
-    model.fit(X_train, y_train)
+    # Standardize first (inside a pipeline) so the L1 penalty treats every
+    # feature on the same scale; X_train is the unscaled feature frame.
+    pipe = Pipeline([
+        ("scaler", StandardScaler()),
+        ("clf", LogisticRegression(
+            l1_ratio=1.0, solver="liblinear", C=C, max_iter=1000, random_state=random_state,
+        )),
+    ])
+    pipe.fit(X_train, y_train)
 
-    coefs = model.coef_[0]
+    coefs = pipe["clf"].coef_[0]
     zeroed = [col for col, coef in zip(X_train.columns, coefs) if coef == 0.0]
     selected = [col for col in X_train.columns if col not in zeroed]
 

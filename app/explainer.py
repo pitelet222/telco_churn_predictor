@@ -25,6 +25,15 @@ Component values are combined with the ensemble weights, so for each request
 where ``base_value`` is the ensemble's mean probability over the background
 set. Values are in probability units (multiply by 100 for percentage points).
 
+Each component is a scikit-learn ``Pipeline`` (``scaler -> clf`` for
+Logistic Regression, ``clf`` alone for the tree models; see
+src/model_bundle.py). The explainer takes *unscaled* feature rows, runs each
+pipeline's preprocessing steps on both the rows and the background, and
+explains the final estimator. A per-feature affine scaler does not change
+interventional SHAP values (each feature's attribution only depends on
+whether it takes the row's or the background's value), so the attributions
+are reported against the original, unscaled features.
+
 shap is only needed for the two tree components and is imported lazily, so
 this module can be imported on hosts where shap's native extension is
 blocked.
@@ -38,9 +47,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-# Size of the background sample persisted next to the model artifacts.
+# Size of the background sample stored in the model bundle.
 BACKGROUND_SIZE = 100
-BACKGROUND_FILENAME = "shap_background.csv"
 
 
 @dataclass(frozen=True)
@@ -57,11 +65,27 @@ class Explanation:
 
 
 def sample_background(
-    X_scaled: pd.DataFrame, n: int = BACKGROUND_SIZE, random_state: int = 42
+    X: pd.DataFrame, n: int = BACKGROUND_SIZE, random_state: int = 42
 ) -> pd.DataFrame:
-    """Deterministic background sample of (scaled) training rows."""
-    n = min(n, len(X_scaled))
-    return X_scaled.sample(n=n, random_state=random_state).reset_index(drop=True)
+    """Deterministic background sample of (unscaled) training rows."""
+    n = min(n, len(X))
+    return X.sample(n=n, random_state=random_state).reset_index(drop=True)
+
+
+def split_pipeline(model: Any) -> tuple[list[Any], Any]:
+    """``(preprocessing steps, final estimator)`` of a Pipeline (or a bare model)."""
+    steps = getattr(model, "steps", None)
+    if steps is None:
+        return [], model
+    return [step for _, step in steps[:-1]], steps[-1][1]
+
+
+def _preprocess(steps: list[Any], X: pd.DataFrame) -> pd.DataFrame:
+    """Apply fitted preprocessing ``steps`` and keep the column names."""
+    out = X
+    for step in steps:
+        out = pd.DataFrame(step.transform(out), columns=X.columns, index=X.index)
+    return out
 
 
 def _sigmoid(z: np.ndarray) -> np.ndarray:
@@ -121,10 +145,11 @@ class EnsembleExplainer:
 
     Parameters
     ----------
-    models     : ``{"lr": LogisticRegression, "gb": GradientBoostingClassifier,
-                 "cat": CatBoostClassifier}`` (the served components)
+    models     : ``{"lr": Pipeline, "gb": Pipeline, "cat": Pipeline}`` (the
+                 served components; bare estimators also work). The ``lr``
+                 component's final estimator must be a LogisticRegression.
     weights    : ``{name: weight}``; must cover every model and sum to 1
-    background : scaled background rows (columns = model feature order)
+    background : unscaled background rows (columns = model feature order)
     """
 
     def __init__(
@@ -143,39 +168,46 @@ class EnsembleExplainer:
         self.models = models
         self.weights = weights
         self.feature_names = list(background.columns)
-        self._background = background.to_numpy(dtype=float)
+        self._parts = {name: split_pipeline(model) for name, model in models.items()}
+        self._backgrounds = {
+            name: _preprocess(steps, background) for name, (steps, _) in self._parts.items()
+        }
         self._tree_explainers = {
             name: shap.TreeExplainer(
-                model,
-                data=background,
+                estimator,
+                data=self._backgrounds[name],
                 model_output="probability",
                 feature_perturbation="interventional",
             )
-            for name, model in models.items()
+            for name, (_, estimator) in self._parts.items()
             if name != "lr"
         }
 
-    def explain(self, X_scaled: pd.DataFrame) -> list[Explanation]:
-        """SHAP explanation for each row of ``X_scaled``."""
-        X_scaled = X_scaled[self.feature_names]
-        X = X_scaled.to_numpy(dtype=float)
+    def explain(self, X: pd.DataFrame) -> list[Explanation]:
+        """SHAP explanation for each row of the unscaled feature frame ``X``."""
+        X = X[self.feature_names]
         base = 0.0
-        values = np.zeros_like(X)
+        values = np.zeros(X.shape, dtype=float)
         proba = np.zeros(X.shape[0])
 
         for name, model in self.models.items():
             w = self.weights[name]
+            steps, estimator = self._parts[name]
+            X_in = _preprocess(steps, X)
             if name == "lr":
-                b, v = logistic_probability_shap(model, X, self._background)
+                b, v = logistic_probability_shap(
+                    estimator, X_in.to_numpy(dtype=float),
+                    self._backgrounds[name].to_numpy(dtype=float),
+                )
             else:
-                exp = self._tree_explainers[name](X_scaled)
+                exp = self._tree_explainers[name](X_in)
                 v = np.asarray(exp.values, dtype=float)
                 if v.ndim == 3:          # (n, M, classes): keep P(churn)
                     v = v[..., 1]
                 b = float(np.ravel(exp.base_values)[0])
             base += w * b
             values += w * v
-            proba += w * model.predict_proba(X_scaled)[:, 1]
+            proba += w * model.predict_proba(X)[:, 1]
 
         return [
             Explanation(

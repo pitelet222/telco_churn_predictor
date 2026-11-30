@@ -25,6 +25,7 @@ from app.churn_service import (
     _format_shap_factor,
     get_decision_threshold,
     get_model_metadata,
+    get_model_version,
     model_what_if,
     predict_churn,
     risk_level_for,
@@ -197,8 +198,12 @@ class TestPredictChurn:
             "risk_source",
             "model_what_if",
             "customer_summary",
+            "model_version",
         }
         assert set(result.keys()) == expected_keys
+
+    def test_model_version_matches_bundle(self, high_risk_customer):
+        assert predict_churn(high_risk_customer)["model_version"] == get_model_version()
 
     def test_probability_in_valid_range(self, high_risk_customer):
         """Churn probability must be between 0 and 1."""
@@ -538,3 +543,12 @@ class TestModelMetadata:
         """Stored ROC-AUC should be between 0.5 and 1.0 (better than random)."""
         meta = get_model_metadata()
         assert 0.5 < meta["test_roc_auc"] <= 1.0
+
+    def test_contains_lineage(self):
+        """The bundle's lineage is part of the served metadata."""
+        meta = get_model_metadata()
+        for key in ("model_version", "training_date", "git_sha", "data_sha256",
+                    "library_versions", "feature_names"):
+            assert key in meta, key
+        assert meta["model_version"] == get_model_version()
+        assert meta["feature_names"] == FEATURE_COLUMNS

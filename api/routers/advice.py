@@ -24,7 +24,7 @@ async def advice(payload: AdviceRequest) -> AdviceResponse:
         churn_result = predict_churn(payload.customer.model_dump())
     except Exception as exc:
         logger.exception("Prediction step failed in /advice")
-        raise HTTPException(status_code=500, detail=f"Prediction error: {exc}")
+        raise HTTPException(status_code=500, detail="Internal error during prediction") from exc
 
     # 2. Call the LLM for retention advice (I/O-bound, now async)
     try:
@@ -34,7 +34,7 @@ async def advice(payload: AdviceRequest) -> AdviceResponse:
         )
     except Exception as exc:
         logger.exception("LLM call failed in /advice")
-        raise HTTPException(status_code=502, detail=f"LLM error: {exc}")
+        raise HTTPException(status_code=502, detail="Retention advisor is unavailable") from exc
 
     return AdviceResponse(
         prediction=PredictionResponse(**churn_result),

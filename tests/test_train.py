@@ -3,7 +3,9 @@ Tests for src/train.py — data loading and splitting utilities.
 
 Covers:
     - load_data: correct shapes and types
-    - split_and_scale: stratification, scaling, no data leakage
+    - split_data: stratification, unscaled features
+    - build_model: scaler inside the pipeline, fitted per training fold
+    - save_artifacts: one versioned model bundle + metadata sidecar
 """
 
 import json
@@ -14,16 +16,19 @@ import pytest
 from sklearn.datasets import make_classification
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.pipeline import Pipeline
 from sklearn.tree import DecisionTreeClassifier
 
 import src.train as train_mod
+from src.model_bundle import BUNDLE_FILENAME, METADATA_FILENAME, load_bundle
 from src.train import (
+    build_model,
     compare_models_cv,
     load_data,
     load_tuned_configs,
     oof_ensemble_proba,
     select_decision_threshold,
-    split_and_scale,
+    split_data,
 )
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -42,7 +47,7 @@ class TestLoadData:
 
     def test_target_not_in_features(self):
         """The 'Churn' column must NOT be in X (features)."""
-        X, y = load_data()
+        X, _ = load_data()
         assert "Churn" not in X.columns
 
     def test_target_is_binary(self):
@@ -72,76 +77,60 @@ class TestLoadData:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-class TestSplitAndScale:
-    """Tests for split_and_scale(): stratified split + StandardScaler."""
+class TestSplitData:
+    """Tests for split_data(): stratified split of the unscaled features."""
 
     @pytest.fixture(scope="class")
     def split_result(self):
         """Load data and split once for all tests in this class."""
         X, y = load_data()
-        return split_and_scale(X, y, test_size=0.3, random_state=42)
+        return X, split_data(X, y, test_size=0.3, random_state=42)
 
-    def test_returns_five_items(self, split_result):
-        """Must return (X_train, X_test, y_train, y_test, scaler)."""
-        assert len(split_result) == 5
+    def test_returns_four_items(self, split_result):
+        """Must return (X_train, X_test, y_train, y_test)."""
+        assert len(split_result[1]) == 4
 
     def test_train_test_sizes(self, split_result):
         """70/30 split: train should be ~70% of total."""
-        X_train, X_test, y_train, y_test, _ = split_result
-        total = len(X_train) + len(X_test)
-        train_ratio = len(X_train) / total
-        assert 0.68 <= train_ratio <= 0.72, (
-            f"Expected ~0.70 train ratio, got {train_ratio:.3f}"
-        )
+        X_train, X_test, _, _ = split_result[1]
+        train_ratio = len(X_train) / (len(X_train) + len(X_test))
+        assert 0.68 <= train_ratio <= 0.72, f"Expected ~0.70 train ratio, got {train_ratio:.3f}"
 
     def test_features_preserved(self, split_result):
-        """Train and test must have the same number of columns."""
-        X_train, X_test, _, _, _ = split_result
-        assert X_train.shape[1] == X_test.shape[1]
+        """Train and test must have the same columns."""
+        X_train, X_test, _, _ = split_result[1]
+        assert list(X_train.columns) == list(X_test.columns)
 
     def test_stratification(self, split_result):
         """Churn ratio should be similar in train and test sets."""
-        _, _, y_train, y_test, _ = split_result
-        train_churn_rate = y_train.mean()
-        test_churn_rate = y_test.mean()
-        # Allow 2% tolerance
-        assert abs(train_churn_rate - test_churn_rate) < 0.02, (
-            f"Stratification broken: train={train_churn_rate:.3f}, "
-            f"test={test_churn_rate:.3f}"
-        )
+        _, _, y_train, y_test = split_result[1]
+        assert abs(y_train.mean() - y_test.mean()) < 0.02
 
-    def test_scaling_zero_mean(self, split_result):
-        """After StandardScaler, train features should have ~0 mean."""
-        X_train, _, _, _, _ = split_result
-        means = X_train.mean()
-        # Each feature's mean should be very close to 0
-        assert (means.abs() < 0.1).all(), (
-            f"Some features have mean far from 0: {means[means.abs() >= 0.1]}"
-        )
+    def test_features_are_not_scaled(self, split_result):
+        """Scaling lives inside the model pipelines, not in the split."""
+        X, (X_train, _, _, _) = split_result
+        pd.testing.assert_frame_equal(X_train, X.loc[X_train.index])
+        assert X_train["tenure"].max() > 10
 
-    def test_scaling_unit_variance(self, split_result):
-        """After StandardScaler, train features should have ~1 std."""
-        X_train, _, _, _, _ = split_result
-        stds = X_train.std()
-        # Each feature's std should be close to 1 (±0.2 tolerance)
-        assert ((stds - 1.0).abs() < 0.2).all(), (
-            f"Some features have std far from 1: {stds[(stds - 1.0).abs() >= 0.2]}"
-        )
 
-    def test_no_data_leakage(self, split_result):
-        """Test set should NOT have zero mean (scaler fitted on train only)."""
-        _, X_test, _, _, _ = split_result
-        test_means = X_test.mean()
-        # Test means should NOT all be exactly 0 (that would mean leakage)
-        assert not (test_means.abs() < 0.001).all(), (
-            "Test set has near-zero means — possible data leakage!"
-        )
+class TestBuildModel:
+    """Each model is a Pipeline; only Logistic Regression has a scaler."""
 
-    def test_scaler_is_fitted(self, split_result):
-        """The returned scaler should already be fitted (has mean_ attribute)."""
-        _, _, _, _, scaler = split_result
-        assert hasattr(scaler, "mean_"), "Scaler is not fitted"
-        assert hasattr(scaler, "scale_"), "Scaler is not fitted"
+    def test_logistic_regression_has_scaler(self):
+        pipe = build_model("Logistic Regression")
+        assert isinstance(pipe, Pipeline)
+        assert [name for name, _ in pipe.steps] == ["scaler", "clf"]
+
+    @pytest.mark.parametrize("name", ["Gradient Boosting", "CatBoost", "Random Forest"])
+    def test_tree_models_are_unscaled(self, name):
+        pipe = build_model(name)
+        assert [step for step, _ in pipe.steps] == ["clf"]
+
+    def test_scaler_is_fitted_on_training_rows_only(self, synthetic_xy):
+        X, y = synthetic_xy
+        X = X * 10 + 3  # not already standardized
+        pipe = build_model("Logistic Regression").fit(X.iloc[:200], y.iloc[:200])
+        np.testing.assert_allclose(pipe["scaler"].mean_, X.iloc[:200].mean().to_numpy())
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -230,6 +219,7 @@ class TestPipelineThresholdNotTunedOnTest:
             captured["args"], captured["kwargs"] = args, kwargs
 
         monkeypatch.setattr(train_mod, "save_artifacts", fake_save)
+        monkeypatch.setattr(train_mod, "DATA_PATH", train_mod.Path("does-not-exist.csv"))
 
         train_mod.run_training_pipeline()
 
@@ -243,11 +233,11 @@ class TestPipelineThresholdNotTunedOnTest:
         assert analysis["test"]["threshold"] == kw["decision_threshold"]
         assert analysis["test"]["n"] == n_test
         assert "cost_per_customer" in analysis["test"]["ci"]
-        ensemble_metrics = captured["args"][2]
+        ensemble_metrics = captured["args"][1]
         assert ensemble_metrics["test_recall"] == analysis["test"]["recall"]
 
         # Model selection / CV come from train-only repeated CV (5 x 3).
-        cv_summary = captured["args"][3]
+        cv_summary = captured["args"][2]
         assert cv_summary["pr_auc"]["n_folds"] == 15
         selection = kw["model_selection"]
         assert "Ensemble" in selection["models"]
@@ -274,6 +264,10 @@ class TestPipelineThresholdNotTunedOnTest:
         assert bands["labels"] == ["Low", "Medium", "High", "Very High"]
         assert bands["cutoffs"] == sorted(bands["cutoffs"])
         assert sum(v["share"] for v in bands["oof_band_summary"].values()) == pytest.approx(1.0)
+
+        # Every trained model handed to save_artifacts is a fitted pipeline.
+        for model, _ in captured["args"][0].values():
+            assert isinstance(model, Pipeline)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -370,3 +364,55 @@ class TestCompareModelsCv:
         assert evs["gain_mean"] == pytest.approx(
             np.mean(np.array(folds["Ensemble"]["pr_auc"]) - np.array(folds[best]["pr_auc"]))
         )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  MODEL BUNDLE (save_artifacts)
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestSaveArtifactsBundle:
+    @pytest.fixture(scope="class")
+    def saved(self, tmp_path_factory, synthetic_xy):
+        X, y = synthetic_xy
+        configs = {
+            "Logistic Regression": _CHEAP_CONFIGS["lr"],
+            "Gradient Boosting": _CHEAP_CONFIGS["tree"],
+            "CatBoost": _CHEAP_CONFIGS["tree"],
+        }
+        X_train, X_test, y_train, _ = X.iloc[:240], X.iloc[240:], y.iloc[:240], y.iloc[240:]
+        trained = train_mod.train_all_models(X_train, y_train, configs)
+        cv = {m: {"mean": 0.8, "sd": 0.01} for m in ("roc_auc", "pr_auc", "brier")}
+        out = tmp_path_factory.mktemp("models")
+        bundle = train_mod.save_artifacts(
+            trained, {"test_roc_auc": 0.8}, cv, X_train, X_test,
+            output_dir=out, decision_threshold=0.3,
+            risk_bands={"labels": ["Low", "High"], "cutoffs": [0.5]},
+            calibration_report={"applied": False},
+            data_sha256="ab" * 32,
+        )
+        return out, bundle, X_test
+
+    def test_writes_bundle_and_sidecar(self, saved):
+        out, bundle, _ = saved
+        assert (out / BUNDLE_FILENAME).exists()
+        sidecar = json.loads((out / METADATA_FILENAME).read_text())
+        assert sidecar["model_version"] == bundle["model_version"]
+        assert sidecar["data_sha256"] == "ab" * 32
+        assert sidecar["decision_threshold"] == 0.3
+        assert set(sidecar["library_versions"]) >= {"python", "scikit-learn", "catboost"}
+        assert sidecar["component_pipelines"]["Logistic Regression"] == ["scaler", "clf"]
+
+    def test_bundle_round_trip(self, saved):
+        out, bundle, X_test = saved
+        loaded = load_bundle(out / BUNDLE_FILENAME, expected_features=list(X_test.columns))
+        assert loaded["model_version"] == bundle["model_version"]
+        assert loaded["model_version"].endswith("-abababab")
+        assert set(loaded["components"]) == {"lr", "gb", "cat"}
+        assert loaded["decision_threshold"] == 0.3
+        assert loaded["risk_bands"]["cutoffs"] == [0.5]
+        assert list(loaded["background"].columns) == list(X_test.columns)
+        for key, model in loaded["components"].items():
+            np.testing.assert_allclose(
+                model.predict_proba(X_test), bundle["components"][key].predict_proba(X_test),
+            )

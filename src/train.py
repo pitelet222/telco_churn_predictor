@@ -1,8 +1,14 @@
 """
 Training pipeline for Telco Churn models.
 
-Loads the processed data, splits, scales, trains 6 models + an ensemble,
-and persists the best artifacts to the models/ directory.
+Loads the processed data, splits it, trains 6 models + an ensemble and
+saves the served ensemble as one versioned bundle
+(``models/model_bundle.joblib``, see src/model_bundle.py) plus the
+human-readable ``models/model_metadata.json`` sidecar.
+
+Every model is a ``Pipeline``: Logistic Regression standardizes its inputs
+inside the pipeline, the tree models take the features unscaled. Pipelines
+are refit per CV fold, so no scaler ever sees a validation fold.
 
 Can be run as a script:
     python -m src.train
@@ -16,7 +22,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import joblib
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
@@ -26,10 +31,10 @@ from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
-from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import Pipeline
 from sklearn.utils import ClassifierTags, Tags, TargetTags
 
-from app.explainer import BACKGROUND_FILENAME, BACKGROUND_SIZE, sample_background
+from app.explainer import BACKGROUND_SIZE, sample_background
 from src.calibration import assess_calibration
 from src.evaluate import (
     compute_overfitting_gap,
@@ -42,11 +47,19 @@ from src.evaluate import (
     naive_baselines,
     reliability_report,
 )
+from src.model_bundle import (
+    BUNDLE_FILENAME,
+    METADATA_FILENAME,
+    build_bundle,
+    file_sha256,
+    git_sha,
+    make_pipeline,
+    save_bundle,
+)
 from src.model_selection import (
     DEFAULT_N_REPEATS,
     adopt_if_gain_exceeds_se,
     cv_fold_scores,
-    factory_from_config,
     repeated_cv,
     summarize_fold_scores,
 )
@@ -115,10 +128,18 @@ MODEL_CONFIGS: dict[str, tuple] = {
     ),
 }
 
-# Components of the served soft-voting ensemble (app/churn_service.py loads
-# exactly these three artifacts). The training pipeline reports, on train-only
-# repeated CV, how they and the ensemble compare with every other model.
+# Components of the served soft-voting ensemble (saved in the model bundle
+# that app/churn_service.py loads). The training pipeline reports, on
+# train-only repeated CV, how they and the ensemble compare with every other
+# model.
 ENSEMBLE_COMPONENTS = ["Logistic Regression", "Gradient Boosting", "CatBoost"]
+
+# Short serving key of each ensemble component (bundle["components"] keys).
+COMPONENT_KEYS = {
+    "Logistic Regression": "lr",
+    "Gradient Boosting": "gb",
+    "CatBoost": "cat",
+}
 
 TUNED_PARAMS_FILENAME = "tuned_hyperparameters.json"
 
@@ -133,29 +154,37 @@ def load_data(path: Path = DATA_PATH) -> tuple[pd.DataFrame, pd.Series]:
     return X, y
 
 
-def split_and_scale(
+def split_data(
     X: pd.DataFrame,
     y: pd.Series,
     test_size: float = settings.TEST_SIZE,
     random_state: int = settings.RANDOM_STATE,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series, StandardScaler]:
-    """Stratified train/test split + StandardScaler (fitted on train only).
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
+    """Stratified train/test split of the *unscaled* features.
+
+    Scaling happens inside each model's ``Pipeline`` (``build_model``), so it
+    is fitted on whatever rows that pipeline is trained on.
 
     Returns
     -------
-    X_train_scaled, X_test_scaled, y_train, y_test, scaler
+    X_train, X_test, y_train, y_test
     """
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=test_size, random_state=random_state, stratify=y
     )
-    scaler = StandardScaler()
-    X_train_scaled = pd.DataFrame(
-        scaler.fit_transform(X_train), columns=X_train.columns, index=X_train.index
-    )
-    X_test_scaled = pd.DataFrame(
-        scaler.transform(X_test), columns=X_test.columns, index=X_test.index
-    )
-    return X_train_scaled, X_test_scaled, y_train, y_test, scaler
+    return X_train, X_test, y_train, y_test
+
+
+def build_model(name: str, model_configs: dict[str, tuple] | None = None) -> Pipeline:
+    """Unfitted ``Pipeline`` for ``name`` (a scaler step only for linear models)."""
+    cls, params = (model_configs if model_configs is not None else MODEL_CONFIGS)[name]
+    return make_pipeline(name, cls, params)
+
+
+def model_factory(name: str, model_configs: dict[str, tuple] | None = None):
+    """Zero-arg factory for ``build_model(name)`` (a fresh pipeline per CV fold)."""
+    configs = model_configs if model_configs is not None else MODEL_CONFIGS
+    return lambda: build_model(name, configs)
 
 
 def train_single_model(
@@ -164,14 +193,13 @@ def train_single_model(
     y_train: pd.Series,
     model_configs: dict[str, tuple] | None = None,
 ) -> tuple:
-    """Instantiate and fit a single model from ``model_configs`` (default MODEL_CONFIGS).
+    """Build and fit the pipeline for ``name`` from ``model_configs`` (default MODEL_CONFIGS).
 
     Returns
     -------
-    (fitted_model, training_time_seconds)
+    (fitted_pipeline, training_time_seconds)
     """
-    cls, params = (model_configs if model_configs is not None else MODEL_CONFIGS)[name]
-    model = cls(**params)
+    model = build_model(name, model_configs)
     start = time.time()
     model.fit(X_train, y_train)
     elapsed = time.time() - start
@@ -283,8 +311,8 @@ def oof_ensemble_proba(
 ) -> np.ndarray:
     """Out-of-fold soft-voting probabilities on the training set.
 
-    Each component is refit from its config on k-1 folds and predicts the
-    held-out fold (``cross_val_predict``); the per-component OOF
+    Each component pipeline (scaler included) is refit from its config on
+    k-1 folds and predicts the held-out fold (``cross_val_predict``); the per-component OOF
     probabilities are then averaged exactly like ``ensemble_predict_proba``.
     All components share one ``StratifiedKFold`` so every row is scored by
     models that never saw it. These predictions are the right place to tune
@@ -294,8 +322,7 @@ def oof_ensemble_proba(
     cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
     probas = []
     for name in component_names:
-        cls, params = configs[name]
-        oof = cross_val_predict(cls(**params), X, y, cv=cv, method="predict_proba")
+        oof = cross_val_predict(build_model(name, configs), X, y, cv=cv, method="predict_proba")
         probas.append(oof[:, 1])
     return np.mean(probas, axis=0)
 
@@ -335,7 +362,7 @@ def cross_validate_ensemble(
             n_splits=settings.CV_FOLDS, n_repeats=DEFAULT_N_REPEATS,
             random_state=settings.RANDOM_STATE,
         )
-    factories = [factory_from_config(*configs[name]) for name in component_names]
+    factories = [model_factory(name, configs) for name in component_names]
     return cv_fold_scores(factories, X, y, cv)
 
 
@@ -364,9 +391,9 @@ def compare_models_cv(
     configs = model_configs if model_configs is not None else MODEL_CONFIGS
     cv = repeated_cv(n_splits=n_splits, n_repeats=n_repeats, random_state=random_state)
     fold_scores: dict[str, dict[str, list[float]]] = {}
-    for name, (cls, params) in configs.items():
+    for name in configs:
         logger.info("Repeated CV: %s...", name)
-        fold_scores[name] = cv_fold_scores(factory_from_config(cls, params), X, y, cv)
+        fold_scores[name] = cv_fold_scores(model_factory(name, configs), X, y, cv)
     logger.info("Repeated CV: ensemble (%s)...", ", ".join(component_names))
     fold_scores["Ensemble"] = cross_validate_ensemble(X, y, component_names, configs, cv)
 
@@ -395,23 +422,8 @@ def compare_models_cv(
 
 # ── Persistence ──────────────────────────────────────────────────────────────
 
-def save_shap_background(
-    X_train_scaled: pd.DataFrame,
-    output_dir: Path = MODELS_DIR,
-    n: int = BACKGROUND_SIZE,
-    random_state: int = settings.RANDOM_STATE,
-) -> Path:
-    """Persist a deterministic sample of scaled training rows for SHAP."""
-    background = sample_background(X_train_scaled, n=n, random_state=random_state)
-    path = output_dir / BACKGROUND_FILENAME
-    background.to_csv(path, index=False)
-    logger.info("Saved %s (%d rows)", BACKGROUND_FILENAME, len(background))
-    return path
-
-
 def save_artifacts(
     models: dict,
-    scaler: StandardScaler,
     ensemble_metrics: dict,
     cv_summary: dict,
     X_train: pd.DataFrame,
@@ -427,46 +439,37 @@ def save_artifacts(
     model_selection: dict | None = None,
     hyperparameters: dict | None = None,
     test_evaluation: dict | None = None,
-) -> None:
-    """Save ensemble component models, scaler, and metadata to disk.
+    data_sha256: str | None = None,
+    training_date: datetime | None = None,
+) -> dict[str, Any]:
+    """Save the versioned model bundle and its ``model_metadata.json`` sidecar.
 
-    ``decision_threshold`` is the serving cutoff (chosen on out-of-fold
-    training predictions); app/churn_service.py reads it from
-    ``model_metadata.json`` so the deployed cutoff always matches the
-    artifacts it was tuned for. ``risk_bands`` holds the out-of-fold score
-    quantile cutoffs that serving uses for ``risk_level``
-    (see src/risk_bands.py). ``calibration_report`` is the OOF calibration
-    assessment (src/calibration.py); when ``applied`` is True serving maps
-    the averaged probability through ``calibration["params"]``.
-    ``cv_summary`` is the ensemble's repeated-CV summary
-    (``summarize_fold_scores``) on the training set.
+    ``models`` maps every trained model name to ``(fitted_pipeline,
+    train_time)``; the ``ENSEMBLE_COMPONENTS`` go into
+    ``models/model_bundle.joblib`` together with the feature names, a fixed
+    sample of unscaled training rows for SHAP, the decision threshold (chosen
+    on out-of-fold training predictions), the OOF risk-band cutoffs, the
+    calibration report (when ``applied`` is True serving maps the averaged
+    probability through ``calibration["params"]``) and lineage:
+    ``model_version``, training date, git SHA, the processed data's SHA-256
+    and library versions. ``cv_summary`` is the ensemble's repeated-CV
+    summary (``summarize_fold_scores``) on the training set.
+
+    Returns the bundle dict.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
+    training_date = training_date or datetime.now()
+    if data_sha256 is None:
+        data_sha256 = file_sha256(DATA_PATH)
 
-    # Save ensemble components
-    artifact_map = {
-        "Logistic Regression": "logistic_regression.pkl",
-        "Gradient Boosting": "gradient_boosting.pkl",
-        "CatBoost": "catboost_model.pkl",
-    }
-    for name, filename in artifact_map.items():
-        joblib.dump(models[name][0], output_dir / filename)
-        logger.info("Saved %s", filename)
+    weights = [round(1 / len(ENSEMBLE_COMPONENTS), 6)] * len(ENSEMBLE_COMPONENTS)
+    background = sample_background(X_train, n=BACKGROUND_SIZE, random_state=settings.RANDOM_STATE)
 
-    # Scaler
-    joblib.dump(scaler, output_dir / "scaler.pkl")
-    logger.info("Saved scaler.pkl")
-
-    # SHAP background: a fixed sample of scaled training rows, used by
-    # app/explainer.py as the reference distribution for the served ensemble.
-    save_shap_background(X_train, output_dir)
-
-    # Metadata
     metadata = {
         "model_name": "Telco Customer Churn - Ensemble Predictor",
         "model_type": "Soft Voting Ensemble",
         "ensemble_components": ENSEMBLE_COMPONENTS,
-        "weights": [round(1 / len(ENSEMBLE_COMPONENTS), 6)] * len(ENSEMBLE_COMPONENTS),
+        "weights": weights,
         "voting_method": "soft (probability averaging)",
         "calibration": calibration_report or {},
         **ensemble_metrics,
@@ -487,23 +490,46 @@ def save_artifacts(
         "train_set_size": len(X_train),
         "test_set_size": len(X_test),
         "n_features": X_train.shape[1],
-        "feature_scaling": "StandardScaler (fitted on training data)",
+        "feature_scaling": (
+            "StandardScaler inside the Logistic Regression pipeline (fitted on the rows "
+            "that pipeline is trained on); tree models use unscaled features"
+        ),
+        "component_pipelines": {
+            name: [step for step, _ in models[name][0].steps] for name in ENSEMBLE_COMPONENTS
+        },
         "shap_background": {
-            "file": BACKGROUND_FILENAME,
-            "rows": min(BACKGROUND_SIZE, len(X_train)),
-            "source": "random sample of scaled training rows",
+            "stored_in": BUNDLE_FILENAME,
+            "rows": len(background),
+            "source": "random sample of unscaled training rows",
             "random_state": settings.RANDOM_STATE,
         },
         "target_variable": "Churn",
-        "training_date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "notes": (
             "Components and hyperparameters are compared on train-only repeated CV "
             "(model_selection, hyperparameters); the test set is scored once (test_evaluation)."
         ),
     }
-    with open(output_dir / "model_metadata.json", "w") as f:
-        json.dump(metadata, f, indent=4)
-    logger.info("Saved model_metadata.json")
+
+    bundle = build_bundle(
+        components={COMPONENT_KEYS[name]: models[name][0] for name in ENSEMBLE_COMPONENTS},
+        component_names={COMPONENT_KEYS[name]: name for name in ENSEMBLE_COMPONENTS},
+        weights={
+            COMPONENT_KEYS[name]: w for name, w in zip(ENSEMBLE_COMPONENTS, weights, strict=True)
+        },
+        feature_names=list(X_train.columns),
+        background=background,
+        metadata=metadata,
+        data_sha256=data_sha256,
+        training_date=training_date,
+        git_commit=git_sha(BASE_DIR),
+    )
+    save_bundle(bundle, output_dir / BUNDLE_FILENAME)
+
+    # Human-readable sidecar: the same metadata (lineage included).
+    with open(output_dir / METADATA_FILENAME, "w") as f:
+        json.dump(bundle["metadata"], f, indent=4)
+    logger.info("Saved %s (model_version=%s)", METADATA_FILENAME, bundle["model_version"])
+    return bundle
 
 
 # ── Main entry point ─────────────────────────────────────────────────────────
@@ -538,9 +564,11 @@ def run_training_pipeline(tuned_params_path: Path | None = None) -> None:
     X, y = load_data()
     logger.info("%d records, %d features", X.shape[0], X.shape[1])
 
-    # 2. Split & scale
-    logger.info("Splitting & scaling...")
-    X_train, X_test, y_train, y_test, scaler = split_and_scale(X, y)
+    data_sha256 = file_sha256(DATA_PATH) if Path(DATA_PATH).exists() else None
+
+    # 2. Split (scaling happens inside each model pipeline)
+    logger.info("Splitting...")
+    X_train, X_test, y_train, y_test = split_data(X, y)
     logger.info("Train: %d | Test: %d", len(X_train), len(X_test))
 
     # 3. Hyperparameters: defaults, unless src/tune.py adopted tuned values
@@ -640,9 +668,8 @@ def run_training_pipeline(tuned_params_path: Path | None = None) -> None:
         )
 
     # 7a. Naive baselines on the same test customers (paired bootstrap savings)
-    # The business rule needs the unscaled tenure / Contract columns.
     try:
-        rule_contact = month_to_month_short_tenure_rule(X.loc[X_test.index])
+        rule_contact = month_to_month_short_tenure_rule(X_test)
     except KeyError as exc:
         logger.warning("Skipping the month-to-month & tenure<12 baseline: %s", exc)
         rule_contact = None
@@ -743,12 +770,13 @@ def run_training_pipeline(tuned_params_path: Path | None = None) -> None:
     # 9. Save
     logger.info("Saving artifacts...")
     save_artifacts(
-        trained, scaler, ensemble_metrics, cv_summary, X_train, X_test,
+        trained, ensemble_metrics, cv_summary, X_train, X_test,
         calibration_report=calibration_report, threshold_analysis=threshold_analysis,
         regularization=regularization, l1_feature_selection=l1_report,
         per_model_gaps=gap_reports, decision_threshold=decision_threshold,
         risk_bands=risk_bands, model_selection=model_selection,
         hyperparameters=hyperparameters, test_evaluation=test_evaluation,
+        data_sha256=data_sha256,
     )
 
     logger.info("=" * 70)

@@ -5,16 +5,16 @@ Entry point for the REST API.  Run with:
     uvicorn api.main:app --reload
 """
 
-from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from api.routers import advice, health, predict
 from config import settings
 from log_config import get_logger
-from api.routers import health, predict, advice
 
 logger = get_logger(__name__)
 
@@ -23,10 +23,11 @@ logger = get_logger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Pre-load model artifacts and the SHAP explainer so requests stay fast."""
-    logger.info("Loading model artifacts at startup …")
-    from app.churn_service import _load_artifacts, get_explainer
-    _load_artifacts()
+    """Pre-load the model bundle and the SHAP explainer so requests stay fast."""
+    logger.info("Loading model bundle at startup …")
+    from app.churn_service import get_bundle, get_explainer
+    bundle = get_bundle()
+    logger.info("Serving model_version=%s", bundle["model_version"])
     try:
         get_explainer()
     except Exception as exc:  # noqa: BLE001 - predictions still work without SHAP
@@ -49,6 +50,16 @@ app = FastAPI(
     ),
     lifespan=lifespan,
 )
+
+# ── Errors ──────────────────────────────────────────────────────────────────
+# Anything unhandled becomes a generic 500: the details go to the log, never
+# to the client.
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.error("Unhandled error on %s %s", request.method, request.url.path, exc_info=exc)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
 
 # ── CORS ────────────────────────────────────────────────────────────────────
 # In production, lock down origins instead of allowing "*"

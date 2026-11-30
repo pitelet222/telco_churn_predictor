@@ -1,25 +1,29 @@
 """
 Churn Prediction Service
-Loads the trained ensemble model + scaler and exposes a predict function
-that returns churn probability, a relative risk band and the binary retention
-flag for a single customer.
+Loads the versioned model bundle (models/model_bundle.joblib, written by
+src/train.py) and exposes a predict function that returns churn probability,
+a relative risk band, the binary retention flag and the model_version for a
+single customer.
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
-import joblib
 import numpy as np
 import pandas as pd
 
-from app.explainer import BACKGROUND_FILENAME, EnsembleExplainer, Explanation
+from app.explainer import EnsembleExplainer, Explanation
 from config import settings
 from log_config import get_logger
-from src.calibration import apply_calibration
 from src.data_preprocessing import FEATURE_COLUMNS, transform_record
+from src.model_bundle import (
+    BUNDLE_FILENAME,
+    ensemble_proba,
+    load_bundle,
+    normalized_weights,
+)
 from src.risk_bands import assign_risk_level, legacy_risk_level
 
 logger = get_logger(__name__)
@@ -81,30 +85,32 @@ CUSTOMER_FIELDS = {
 
 
 # ── Singleton model loader ──────────────────────────────────────────────────
-_models = None
-_scaler = None
-_metadata = None
+_bundle: dict[str, Any] | None = None
 _explainer = None
 
 
-def _load_artifacts():
-    """Load individual models, scaler, and metadata once (cached).
-    We load the 3 component models separately instead of the VotingClassifier
-    to avoid scikit-learn version mismatch issues.
+def get_bundle() -> dict[str, Any]:
+    """The validated model bundle, loaded once (cached).
+
+    ``load_bundle`` checks the bundle's feature names against the serving
+    schema (``FEATURE_COLUMNS``) and every component, and logs a warning for
+    each library whose installed version differs from the training one.
     """
-    global _models, _scaler, _metadata
-    if _models is None:
-        logger.info("Loading model artifacts from %s", MODELS_DIR)
-        _models = {
-            "lr": joblib.load(MODELS_DIR / "logistic_regression.pkl"),
-            "gb": joblib.load(MODELS_DIR / "gradient_boosting.pkl"),
-            "cat": joblib.load(MODELS_DIR / "catboost_model.pkl"),
-        }
-        _scaler = joblib.load(MODELS_DIR / "scaler.pkl")
-        with open(MODELS_DIR / "model_metadata.json") as f:
-            _metadata = json.load(f)
-        logger.info("All artifacts loaded successfully")
-    return _models, _scaler, _metadata
+    global _bundle
+    if _bundle is None:
+        path = MODELS_DIR / BUNDLE_FILENAME
+        logger.info("Loading model bundle %s", path)
+        _bundle = load_bundle(path, expected_features=FEATURE_COLUMNS)
+    return _bundle
+
+
+def _metadata() -> dict[str, Any]:
+    return get_bundle().get("metadata") or {}
+
+
+def get_model_version() -> str:
+    """``model_version`` of the served bundle (training date + data hash)."""
+    return str(get_bundle()["model_version"])
 
 
 # ── Decision threshold ──────────────────────────────────────────────────────
@@ -164,8 +170,7 @@ def get_decision_threshold() -> float:
     global _threshold_cache
     override = settings.CHURN_THRESHOLD
     if _threshold_cache is None or _threshold_cache[0] != override:
-        _, _, metadata = _load_artifacts()
-        _threshold_cache = (override, resolve_decision_threshold(metadata, override))
+        _threshold_cache = (override, resolve_decision_threshold(_metadata(), override))
     return _threshold_cache[1]
 
 
@@ -174,9 +179,8 @@ _legacy_band_warned = False
 
 
 def get_risk_bands() -> dict[str, Any] | None:
-    """OOF score-quantile band cutoffs from model_metadata.json, or None."""
-    _, _, metadata = _load_artifacts()
-    bands = (metadata or {}).get("risk_bands") or None
+    """OOF score-quantile band cutoffs from the model bundle, or None."""
+    bands = _metadata().get("risk_bands") or None
     if bands and bands.get("labels") and bands.get("cutoffs"):
         return bands
     return None
@@ -201,43 +205,14 @@ def risk_level_for(proba: float, threshold: float, risk_bands: dict[str, Any] | 
     return legacy_risk_level(proba, threshold)
 
 
-# Order of the served components and their names in model_metadata.json.
-_COMPONENT_NAMES = {
-    "lr": "Logistic Regression",
-    "gb": "Gradient Boosting",
-    "cat": "CatBoost",
-}
-
-
 def get_ensemble_weights() -> dict[str, float]:
-    """Soft-voting weights per component, from model_metadata.json.
-
-    Falls back to equal weights when the metadata does not list them.
-    """
-    models, _, metadata = _load_artifacts()
-    names = (metadata or {}).get("ensemble_components")
-    weights = (metadata or {}).get("weights")
-    if names and weights and len(names) == len(weights):
-        by_name = dict(zip(names, weights, strict=True))
-        raw = {key: float(by_name[name]) for key, name in _COMPONENT_NAMES.items() if name in by_name}
-        if set(raw) == set(models):
-            total = sum(raw.values())
-            return {key: w / total for key, w in raw.items()}
-    return {key: 1.0 / len(models) for key in models}
+    """Soft-voting weights per component key (``lr``/``gb``/``cat``), summing to 1."""
+    return normalized_weights(get_bundle())
 
 
 def _load_background() -> pd.DataFrame:
-    """Scaled SHAP background rows persisted by src/train.py."""
-    path = MODELS_DIR / BACKGROUND_FILENAME
-    if not path.exists():
-        raise FileNotFoundError(
-            f"{path} is missing; retrain (python -m src.train) to write the SHAP background set"
-        )
-    background = pd.read_csv(path)
-    missing = set(FEATURE_COLUMNS) - set(background.columns)
-    if missing:
-        raise ValueError(f"{path} lacks feature columns: {sorted(missing)}")
-    return background[FEATURE_COLUMNS]
+    """Unscaled SHAP background rows stored in the model bundle."""
+    return get_bundle()["background"][FEATURE_COLUMNS]
 
 
 def get_explainer() -> EnsembleExplainer:
@@ -245,14 +220,15 @@ def get_explainer() -> EnsembleExplainer:
 
     The API builds it at startup (api/main.py lifespan). It raises if shap
     cannot be imported (e.g. Windows Application Control blocks its native
-    extension) or the background file is missing; predict_churn then falls
-    back to the manual risk rules.
+    extension); predict_churn then falls back to the manual risk rules.
     """
     global _explainer
     if _explainer is None:
         logger.info("Initialising SHAP ensemble explainer...")
-        models, _, _ = _load_artifacts()
-        _explainer = EnsembleExplainer(models, get_ensemble_weights(), _load_background())
+        bundle = get_bundle()
+        _explainer = EnsembleExplainer(
+            bundle["components"], get_ensemble_weights(), _load_background(),
+        )
         logger.info("SHAP explainer ready")
     return _explainer
 
@@ -272,25 +248,16 @@ def _encode_customer(raw: dict) -> pd.DataFrame:
 
 
 # ── Scoring ─────────────────────────────────────────────────────────────────
-def _score(customer_data: dict) -> tuple[float, pd.DataFrame, pd.DataFrame]:
-    """Served ensemble P(churn) plus the unscaled and scaled feature rows."""
-    models, scaler, metadata = _load_artifacts()
-    if scaler is None:
-        raise RuntimeError("Scaler failed to load from artifacts")
+def _score(customer_data: dict) -> tuple[float, pd.DataFrame]:
+    """Served ensemble P(churn) plus the (unscaled) feature row.
+
+    Soft voting over the bundle's component pipelines (each applies its own
+    scaling), then the single post-averaging calibrator when training found
+    one was needed (bundle ``calibration.applied``; see src/calibration.py).
+    """
     features = _encode_customer(customer_data)
-    features_scaled = pd.DataFrame(
-        scaler.transform(features), columns=features.columns
-    )
-    # Soft voting: weighted average of the components' P(churn)
-    weights = get_ensemble_weights()
-    proba = float(sum(
-        weights[name] * m.predict_proba(features_scaled)[0][1]
-        for name, m in models.items()
-    ))
-    # Single post-averaging calibrator, only if training found one was needed
-    # (model_metadata.json -> calibration.applied; see src/calibration.py).
-    proba = float(apply_calibration(proba, (metadata or {}).get("calibration")))
-    return proba, features, features_scaled
+    proba = float(ensemble_proba(get_bundle(), features)[0])
+    return proba, features
 
 
 # Fields re-scored by model_what_if, and the alternative values tried.
@@ -312,14 +279,14 @@ def model_what_if(customer_data: dict, base_proba: float | None = None) -> list[
     """
     record = {**DEFAULT_CUSTOMER, **{k: v for k, v in customer_data.items() if v is not None}}
     if base_proba is None:
-        base_proba, _, _ = _score(record)
+        base_proba, _ = _score(record)
     scenarios = []
     for field, options in WHAT_IF_FIELDS.items():
         current = record.get(field)
         for value in options:
             if value == current:
                 continue
-            proba, _, _ = _score({**record, field: value})
+            proba, _ = _score({**record, field: value})
             scenarios.append({
                 "field": field,
                 "from_value": str(current),
@@ -356,8 +323,9 @@ def predict_churn(customer_data: dict) -> dict:
         model_what_if      – list[dict] re-scores with one field changed
                              (model what-if, not causal)
         customer_summary   – str
+        model_version      – str, version of the served model bundle
     """
-    proba, features, features_scaled = _score(customer_data)
+    proba, features = _score(customer_data)
 
     # Two separate outputs: the relative band (OOF score quantiles) and the
     # binary decision at the trained threshold (CHURN_THRESHOLD overrides).
@@ -368,7 +336,7 @@ def predict_churn(customer_data: dict) -> dict:
     # Detect key risk factors using SHAP (model-based),
     # with fallback to manual rules if SHAP fails.
     try:
-        risk_factors = _detect_risk_factors_shap(features_scaled, features)
+        risk_factors = _detect_risk_factors_shap(features)
         risk_source = "shap"
         logger.debug("SHAP risk factors computed (%d factors)", len(risk_factors))
     except Exception as exc:  # noqa: BLE001 - any SHAP failure falls back to manual rules
@@ -390,6 +358,7 @@ def predict_churn(customer_data: dict) -> dict:
         "risk_source": risk_source,
         "model_what_if": model_what_if(customer_data, proba),
         "customer_summary": _build_customer_summary(customer_data),
+        "model_version": get_model_version(),
     }
 
 
@@ -480,14 +449,10 @@ def explain_customer(customer_data: dict) -> Explanation:
     ``base_value + values.sum()`` equals the probability returned by
     predict_churn (values are in probability units). Requires shap.
     """
-    _, scaler, _ = _load_artifacts()
-    features = _encode_customer(customer_data)
-    features_scaled = pd.DataFrame(scaler.transform(features), columns=features.columns)
-    return get_explainer().explain(features_scaled)[0]
+    return get_explainer().explain(_encode_customer(customer_data))[0]
 
 
 def _detect_risk_factors_shap(
-    features_scaled: pd.DataFrame,
     features_df: pd.DataFrame,
     top_n: int = settings.SHAP_TOP_N,
 ) -> list[str]:
@@ -500,15 +465,15 @@ def _detect_risk_factors_shap(
 
     Parameters
     ----------
-    features_scaled : scaled single-row feature frame (scaler.transform output)
-    features_df     : unscaled DataFrame (to display original values)
-    top_n           : how many top risk factors to return
+    features_df : unscaled single-row feature frame (model input and the
+                  values shown to the user)
+    top_n       : how many top risk factors to return
 
     Returns
     -------
     list[str]  human-readable risk factor descriptions
     """
-    explanation = get_explainer().explain(features_scaled)[0]
+    explanation = get_explainer().explain(features_df)[0]
 
     impacts = pd.DataFrame({
         "feature": explanation.feature_names,
@@ -573,8 +538,8 @@ def _build_customer_summary(data: dict) -> str:
 
 
 def get_model_metadata() -> dict[str, Any]:
-    """Return model metadata (performance, training date, etc.)."""
-    _, _, metadata = _load_artifacts()
-    if metadata is None:
+    """Return model metadata (performance, lineage, model_version, etc.)."""
+    metadata = _metadata()
+    if not metadata:
         raise RuntimeError("Model metadata not loaded")
     return metadata

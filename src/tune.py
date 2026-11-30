@@ -42,11 +42,11 @@ from sklearn.model_selection import StratifiedKFold, cross_val_score
 
 from config import settings
 from log_config import get_logger
+from src.model_bundle import make_pipeline
 from src.model_selection import (
     DEFAULT_N_REPEATS,
     adopt_if_gain_exceeds_se,
     cv_fold_scores,
-    factory_from_config,
     repeated_cv,
     summarize_scores,
 )
@@ -55,7 +55,7 @@ from src.train import (
     MODEL_CONFIGS,
     TUNED_PARAMS_FILENAME,
     load_data,
-    split_and_scale,
+    split_data,
 )
 
 logger = get_logger(__name__)
@@ -128,6 +128,12 @@ def _search_params(name: str, overrides: dict[str, Any]) -> dict[str, Any]:
     return params
 
 
+def _pipeline_factory(name: str, params: dict[str, Any]) -> Callable[[], Any]:
+    """Fresh served-style pipeline (scaler only for linear models) per fold."""
+    cls, _ = MODEL_CONFIGS[name]
+    return lambda: make_pipeline(name, cls, params)
+
+
 def select_tuned_params(
     name: str,
     X_train,
@@ -145,11 +151,10 @@ def select_tuned_params(
     ``adopt_if_gain_exceeds_se`` dict (on PR-AUC) plus mean +/- SD of every
     fold metric for both candidates and a human-readable ``rationale``.
     """
-    cls, _ = MODEL_CONFIGS[name]
     cv = repeated_cv(n_splits=cv_folds, n_repeats=n_repeats, random_state=random_state)
-    base_scores = cv_fold_scores(factory_from_config(cls, _search_params(name, {})), X_train, y_train, cv)
+    base_scores = cv_fold_scores(_pipeline_factory(name, _search_params(name, {})), X_train, y_train, cv)
     tuned_scores = cv_fold_scores(
-        factory_from_config(cls, _search_params(name, tuned_overrides)), X_train, y_train, cv,
+        _pipeline_factory(name, _search_params(name, tuned_overrides)), X_train, y_train, cv,
     )
     decision = adopt_if_gain_exceeds_se(
         base_scores[SELECTION_METRIC], tuned_scores[SELECTION_METRIC], min_se=min_se,
@@ -195,13 +200,14 @@ def tune_model(
     best_params (baseline_params + tuned_overrides), selection, adopt,
     elapsed_seconds
     """
-    cls, _ = MODEL_CONFIGS[name]
     space_fn = SEARCH_SPACES[name]
     cv = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=random_state)
 
     def objective(trial: optuna.Trial) -> float:
         params = _search_params(name, space_fn(trial))
-        scores = cross_val_score(cls(**params), X_train, y_train, cv=cv, scoring=SCORING)
+        scores = cross_val_score(
+            _pipeline_factory(name, params)(), X_train, y_train, cv=cv, scoring=SCORING,
+        )
         return float(scores.mean())
 
     study = optuna.create_study(direction="maximize", sampler=TPESampler(seed=random_state))
@@ -277,7 +283,7 @@ def run_tuning_pipeline(
     logger.info("=" * 70)
 
     X, y = load_data()
-    X_train, X_test, y_train, _y_test, _ = split_and_scale(X, y)
+    X_train, X_test, y_train, _y_test = split_data(X, y)
     logger.info("Train: %d | Test: %d (test is not used)", len(X_train), len(X_test))
 
     results = tune_all(X_train, y_train, n_trials=n_trials, cv_folds=cv_folds)

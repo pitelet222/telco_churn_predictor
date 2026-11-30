@@ -6,16 +6,18 @@ Covers:
     - GET  /model/metadata   → model info
     - POST /predict          → churn prediction
     - POST /advice           → prediction + LLM retention advice
-    - Input validation       → Pydantic rejects bad payloads (422)
+    - Input validation       → Pydantic rejects bad payloads (422),
+                               including phone/internet consistency and
+                               implausible TotalCharges
+    - Errors                 → generic 500/502 bodies, details only in logs
 """
 
-from unittest.mock import patch, MagicMock, AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 from api.main import app
-
 
 # ── Test client fixture ─────────────────────────────────────────────────────
 
@@ -47,6 +49,24 @@ class TestHealthEndpoint:
         assert isinstance(data["version"], str)
         assert len(data["version"]) > 0
 
+    def test_model_version_is_present(self, client):
+        from app.churn_service import get_model_version
+
+        data = client.get("/health").json()
+        assert data["model_version"] == get_model_version()
+
+    def test_degraded_when_model_unavailable(self, client):
+        with patch(
+            "api.routers.health.get_model_version",
+            side_effect=FileNotFoundError("C:/secret/path/model_bundle.joblib"),
+        ):
+            response = client.get("/health")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "degraded"
+        assert data["model_version"] is None
+        assert "secret" not in response.text
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  MODEL METADATA ENDPOINT
@@ -64,7 +84,7 @@ class TestModelMetadataEndpoint:
         data = client.get("/model/metadata").json()
         expected_keys = [
             "model_name", "model_type", "test_roc_auc",
-            "test_accuracy", "training_date",
+            "test_accuracy", "training_date", "model_version",
         ]
         for key in expected_keys:
             assert key in data, f"Missing key: {key}"
@@ -96,9 +116,14 @@ class TestPredictEndpoint:
         required = [
             "churn_probability", "risk_level", "retention_flag", "decision_threshold",
             "risk_factors", "risk_source", "model_what_if", "customer_summary",
+            "model_version",
         ]
         for field in required:
             assert field in data, f"Missing field: {field}"
+
+    def test_model_version_matches_health(self, client, high_risk_customer):
+        predicted = client.post("/predict", json=high_risk_customer).json()["model_version"]
+        assert predicted == client.get("/health").json()["model_version"]
 
     def test_retention_flag_uses_decision_threshold(self, client, high_risk_customer):
         data = client.post("/predict", json=high_risk_customer).json()
@@ -211,6 +236,131 @@ class TestPredictValidation:
         bad = {**high_risk_customer, "PaymentMethod": "Bitcoin"}
         response = client.post("/predict", json=bad)
         assert response.status_code == 422
+
+
+_NO_INTERNET = {
+    field: "No internet service"
+    for field in (
+        "OnlineSecurity", "OnlineBackup", "DeviceProtection",
+        "TechSupport", "StreamingTV", "StreamingMovies",
+    )
+}
+
+
+class TestPredictConsistencyValidation:
+    """Cross-field rules every training row satisfies → 422 when broken."""
+
+    def test_no_phone_service_with_multiple_lines_returns_422(self, client, high_risk_customer):
+        bad = {**high_risk_customer, "PhoneService": "No", "MultipleLines": "Yes"}
+        response = client.post("/predict", json=bad)
+        assert response.status_code == 422
+        assert "MultipleLines" in response.text
+
+    def test_phone_service_with_no_phone_service_lines_returns_422(self, client, high_risk_customer):
+        bad = {**high_risk_customer, "PhoneService": "Yes", "MultipleLines": "No phone service"}
+        assert client.post("/predict", json=bad).status_code == 422
+
+    def test_consistent_no_phone_service_is_accepted(self, client, high_risk_customer):
+        ok = {**high_risk_customer, "PhoneService": "No", "MultipleLines": "No phone service"}
+        assert client.post("/predict", json=ok).status_code == 200
+
+    def test_no_internet_with_addon_returns_422(self, client, high_risk_customer):
+        bad = {**high_risk_customer, "InternetService": "No", "OnlineSecurity": "Yes"}
+        response = client.post("/predict", json=bad)
+        assert response.status_code == 422
+        assert "OnlineSecurity" in response.text
+
+    def test_internet_with_no_internet_addon_returns_422(self, client, high_risk_customer):
+        bad = {**high_risk_customer, "InternetService": "DSL", "StreamingTV": "No internet service"}
+        response = client.post("/predict", json=bad)
+        assert response.status_code == 422
+        assert "StreamingTV" in response.text
+
+    def test_consistent_no_internet_is_accepted(self, client, high_risk_customer):
+        ok = {
+            **high_risk_customer, **_NO_INTERNET,
+            "InternetService": "No", "MonthlyCharges": 20.0, "TotalCharges": 60.0,
+        }
+        assert client.post("/predict", json=ok).status_code == 200
+
+    def test_total_charges_far_above_history_returns_422(self, client, high_risk_customer):
+        # tenure 3 x $75/month = $225; $5,000 cannot be a 3-month bill history
+        bad = {**high_risk_customer, "TotalCharges": 5000.0}
+        response = client.post("/predict", json=bad)
+        assert response.status_code == 422
+        assert "TotalCharges" in response.text
+
+    def test_total_charges_far_below_history_returns_422(self, client, low_risk_customer):
+        # tenure 60 x $85/month = $5,100; $100 is implausible
+        bad = {**low_risk_customer, "TotalCharges": 100.0}
+        assert client.post("/predict", json=bad).status_code == 422
+
+    def test_new_customer_with_zero_total_is_accepted(self, client, high_risk_customer):
+        ok = {**high_risk_customer, "tenure": 0, "TotalCharges": 0.0}
+        assert client.post("/predict", json=ok).status_code == 200
+
+    def test_new_customer_with_large_total_returns_422(self, client, high_risk_customer):
+        bad = {**high_risk_customer, "tenure": 0, "TotalCharges": 1000.0}
+        assert client.post("/predict", json=bad).status_code == 422
+
+    def test_total_charges_within_tolerance_is_accepted(self, client, low_risk_customer):
+        # Charges change over time: 1.3x the flat estimate is plausible
+        ok = {**low_risk_customer, "TotalCharges": 5100.0 * 1.3}
+        assert client.post("/predict", json=ok).status_code == 200
+
+    def test_advice_applies_the_same_rules(self, client, high_risk_customer):
+        bad = {**high_risk_customer, "PhoneService": "No", "MultipleLines": "No"}
+        response = client.post("/advice", json={"customer": bad})
+        assert response.status_code == 422
+
+
+class TestGenericErrors:
+    """Internal failures return a generic body; details stay in the logs."""
+
+    SECRET = "C:/internal/path/model_bundle.joblib is corrupt"
+
+    def test_predict_failure_returns_generic_500(self, client, high_risk_customer):
+        with patch("api.routers.predict.predict_churn", side_effect=RuntimeError(self.SECRET)):
+            response = client.post("/predict", json=high_risk_customer)
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Internal error during prediction"}
+        assert "internal/path" not in response.text
+
+    def test_advice_prediction_failure_returns_generic_500(self, client, high_risk_customer):
+        with patch("api.routers.advice.predict_churn", side_effect=RuntimeError(self.SECRET)):
+            response = client.post("/advice", json={"customer": high_risk_customer})
+        assert response.status_code == 500
+        assert "internal/path" not in response.text
+
+    def test_llm_failure_does_not_leak_details(self, client, high_risk_customer):
+        with patch(
+            "api.routers.advice.aget_retention_advice",
+            new_callable=AsyncMock,
+            side_effect=Exception("api key sk-123 rejected"),
+        ):
+            response = client.post("/advice", json={"customer": high_risk_customer})
+        assert response.status_code == 502
+        assert "sk-123" not in response.text
+
+    def test_metadata_failure_returns_generic_503(self, client):
+        with patch("api.routers.health.get_model_metadata", side_effect=RuntimeError(self.SECRET)):
+            response = client.get("/model/metadata")
+        assert response.status_code == 503
+        assert "internal/path" not in response.text
+
+    def test_unhandled_exception_handler_is_generic(self):
+        """The app-level handler for anything a router does not catch."""
+        import asyncio
+
+        from starlette.requests import Request
+
+        from api.main import unhandled_exception_handler
+
+        request = Request({"type": "http", "method": "POST", "path": "/predict", "headers": []})
+        response = asyncio.run(unhandled_exception_handler(request, RuntimeError(self.SECRET)))
+        assert response.status_code == 500
+        assert b"internal/path" not in response.body
+        assert b"Internal server error" in response.body
 
 
 # ═══════════════════════════════════════════════════════════════════════════

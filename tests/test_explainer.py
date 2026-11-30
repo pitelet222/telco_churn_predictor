@@ -18,15 +18,14 @@ from sklearn.linear_model import LogisticRegression
 
 from app.churn_service import (
     FEATURE_COLUMNS,
-    MODELS_DIR,
     _load_background,
     get_ensemble_weights,
     predict_churn,
 )
 from app.explainer import (
-    BACKGROUND_FILENAME,
     logistic_probability_shap,
     sample_background,
+    split_pipeline,
 )
 
 
@@ -92,12 +91,26 @@ class TestEnsembleWeightsAndBackground:
         assert set(weights) == {"lr", "gb", "cat"}
         assert sum(weights.values()) == pytest.approx(1.0)
 
-    def test_background_file_matches_features(self):
-        assert (MODELS_DIR / BACKGROUND_FILENAME).exists()
+    def test_background_matches_features(self):
         background = _load_background()
         assert list(background.columns) == FEATURE_COLUMNS
         assert 50 <= len(background) <= 500
         assert not background.isna().any().any()
+
+    def test_background_is_unscaled(self):
+        """The bundle stores raw feature rows; pipelines do their own scaling."""
+        background = _load_background()
+        assert background["tenure"].max() > 10
+        assert set(background["gender"].unique()) <= {0, 1}
+
+    def test_split_pipeline(self):
+        from sklearn.pipeline import Pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        lr = LogisticRegression()
+        steps, est = split_pipeline(Pipeline([("scaler", StandardScaler()), ("clf", lr)]))
+        assert len(steps) == 1 and isinstance(steps[0], StandardScaler) and est is lr
+        assert split_pipeline(lr) == ([], lr)
 
     def test_sample_background_is_deterministic(self):
         df = pd.DataFrame(np.arange(1000).reshape(500, 2), columns=["a", "b"])
@@ -130,9 +143,9 @@ def test_shap_sums_to_served_probability(shap_explainer, profile, request):
 
 
 def test_base_value_is_mean_ensemble_probability(shap_explainer):
-    from app.churn_service import _load_artifacts
+    from app.churn_service import get_bundle
 
-    models, _, _ = _load_artifacts()
+    models = get_bundle()["components"]
     background = _load_background()
     weights = get_ensemble_weights()
     mean_p = sum(w * models[k].predict_proba(background)[:, 1].mean() for k, w in weights.items())
