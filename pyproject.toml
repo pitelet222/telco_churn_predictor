@@ -17,3 +17,10 @@ include = ["src*", "app*", "api*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "smoke: end-to-end training on a 300-row sample (pytest -m smoke)",
+]
+
+[tool.ruff]
+target-version = "py311"
+extend-exclude = ["notebooks"]

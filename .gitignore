@@ -9,5 +9,9 @@ venv/
 .pytest_cache/
 .ruff_cache/
 mlruns/
-mlflow.db
+mlartifacts/
 *.db
+*.sqlite
+
+# DVC local cache/remote never live in the repo (see .dvc/.gitignore)
+/dvc-remote*/

@@ -1,0 +1,116 @@
+schema: '2.0'
+stages:
+  prepare:
+    cmd: python -m src.prepare
+    deps:
+    - path: data/raw/teclo_custommer_churn.csv
+      hash: md5
+      md5: 0f9de68e012bd3aed5fa7cdc9fc421af
+      size: 977501
+    - path: src/data_preprocessing.py
+      hash: md5
+      md5: c220ad00ff4851d9082c49360b5371bb
+      size: 9950
+    - path: src/prepare.py
+      hash: md5
+      md5: 678da1247cdfaaa4b9f85bce444610ba
+      size: 1838
+    outs:
+    - path: data/processed/telco_churn_cleaned.csv
+      hash: md5
+      md5: bade595c314fef0d7bf7dd92c7c12ad8
+      size: 671045
+  train:
+    cmd: python -m src.train
+    deps:
+    - path: app/explainer.py
+      hash: md5
+      md5: bac0c55cdbf134bfffeff5dc8fe076e2
+      size: 9177
+    - path: data/processed/telco_churn_cleaned.csv
+      hash: md5
+      md5: bade595c314fef0d7bf7dd92c7c12ad8
+      size: 671045
+    - path: models/tuned_hyperparameters.json
+      hash: md5
+      md5: 10fe48dc2720cdefacf15a7f74301cf5
+      size: 8905
+    - path: src/calibration.py
+      hash: md5
+      md5: 93f04f370a81732e3de9c01058c23054
+      size: 6415
+    - path: src/data_preprocessing.py
+      hash: md5
+      md5: c220ad00ff4851d9082c49360b5371bb
+      size: 9950
+    - path: src/evaluate.py
+      hash: md5
+      md5: c458d022a3784637e1f17d0742f8a248
+      size: 26102
+    - path: src/model_bundle.py
+      hash: md5
+      md5: fff2eae5c56ef768a314c15ab3877dc0
+      size: 13016
+    - path: src/model_selection.py
+      hash: md5
+      md5: bf16e51a4d227d41712575d77b74762b
+      size: 5775
+    - path: src/params.py
+      hash: md5
+      md5: fa0f1e851349d2e19e266ae842787168
+      size: 3811
+    - path: src/risk_bands.py
+      hash: md5
+      md5: 050405a87186baab47149b92a33123df
+      size: 4454
+    - path: src/train.py
+      hash: md5
+      md5: 87e9bcd4ab10afb6dd0c32842b01c2cb
+      size: 38042
+    params:
+      params.yaml:
+        cost:
+          false_negative: 5.0
+          false_positive: 1.0
+        cv:
+          folds: 5
+          n_repeats: 3
+        models:
+          Logistic Regression:
+            solver: liblinear
+            C: 1.0
+            l1_ratio: 0.0
+            max_iter: 1000
+          Random Forest:
+            n_estimators: 100
+            max_depth: 15
+          Gradient Boosting:
+            n_estimators: 100
+            max_depth: 5
+            learning_rate: 0.1
+            n_iter_no_change: 10
+          XGBoost:
+            n_estimators: 100
+            max_depth: 5
+            learning_rate: 0.1
+          LightGBM:
+            n_estimators: 100
+            max_depth: 5
+            learning_rate: 0.1
+            num_leaves: 31
+          CatBoost:
+            iterations: 100
+            depth: 5
+            learning_rate: 0.1
+        seed: 42
+        split:
+          test_size: 0.3
+    outs:
+    - path: models/model_bundle.joblib
+      hash: md5
+      md5: 03611f942b2aa2ddfef08f262a05226b
+      size: 80257
+    - path: models/model_metadata.json
+      hash: md5
+      md5: 59295973ad8d97a90339731b20e53637
+      size: 34114

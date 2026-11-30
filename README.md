@@ -23,6 +23,7 @@ An end-to-end data science project that predicts customer churn for a telecommun
 - [REST API](#rest-api)
 - [Testing](#testing)
 - [CI/CD](#cicd)
+- [Data & Model Versioning, Experiment Tracking](#data--model-versioning-experiment-tracking)
 - [Installation & Setup](#installation--setup)
 - [Configuration](#configuration)
 - [Docker](#docker)
@@ -107,7 +108,10 @@ telco-churn-prediction/
 ├── src/                          # Source modules
 │   ├── data_preprocessing.py     # Shared raw -> feature transform (training + API)
 │   ├── prepare.py                # python -m src.prepare: raw CSV -> processed CSV
-│   ├── train.py
+│   ├── params.py                 # Loads params.yaml (defaults from config.py)
+│   ├── tracking.py               # Optional MLflow runs (local mlruns/) + Optuna trial callback
+│   ├── train.py                  # python -m src.train (DVC stage "train")
+│   ├── tune.py                   # python -m src.tune (Optuna, on demand)
 │   └── evaluate.py
 │
 ├── scripts/
@@ -122,7 +126,9 @@ telco-churn-prediction/
 │   ├── test_log_config.py        # Logging tests
 │   └── test_train.py             # Training pipeline tests
 │
-├── .github/workflows/ci.yml     # GitHub Actions CI pipeline
+├── .github/workflows/ci.yml     # CI: ruff, unit tests, training smoke, API-only, docker smoke
+├── params.yaml                   # Training parameters (seed, split, costs, CV, model defaults)
+├── dvc.yaml / dvc.lock           # DVC pipeline prepare -> train and its recorded hashes
 ├── pyproject.toml                # Package metadata & editable install config
 ├── config.py                     # Centralized settings (Pydantic BaseSettings)
 ├── log_config.py                 # Rotating file + console logging
@@ -130,6 +136,7 @@ telco-churn-prediction/
 ├── docker-compose.yml            # One-command API deployment
 ├── requirements.txt              # Full dependencies (ML + app + API)
 ├── requirements-api.txt          # API-only dependencies (lighter image)
+├── requirements-dev.txt          # requirements.txt + ruff
 ├── reports/figures/              # Saved plots and visualizations
 ├── .env.example                  # Environment variable template
 └── README.md
@@ -387,14 +394,56 @@ python -m pytest tests/ -v --tb=short
 
 ## CI/CD
 
-The project uses **GitHub Actions** to run the full test suite automatically on every push and pull request to `master`.
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request to `master`:
 
-### Pipeline (`.github/workflows/ci.yml`)
-```
-Push to master → GitHub spins up Ubuntu VM → Installs Python 3.13 + dependencies → Runs pytest (172 tests) → Reports pass/fail
+| Job | What it checks |
+|---|---|
+| `lint` | `ruff check .` (config in `pyproject.toml`, notebooks excluded) |
+| `unit-tests` | Full stack from `requirements.txt` on Linux, `pytest -m "not smoke"` (SHAP tests run here; they skip on hosts where SHAP's native DLL is blocked) |
+| `training-smoke` | `pytest -m smoke`: trains the real pipeline on a 300-row stratified sample, checks the bundle round-trips, the test PR-AUC clears 0.40 and the MLflow run is logged; then `dvc dag` |
+| `api-only` | Only `requirements-api.txt` (what the image installs) + pytest/httpx: API, churn service, bundle, explainer and train/serve parity tests |
+| `docker-smoke` | `docker build`, run the container, wait for `GET /health` = `ok`, `POST /predict` returns a probability and `model_version` |
+
+Run the same checks locally:
+```bash
+pip install -r requirements-dev.txt
+ruff check .
+python -m pytest -m "not smoke"     # unit tests
+python -m pytest -m smoke           # ~1-2 min end-to-end training smoke test
 ```
 
-Results are visible as ✅/❌ on commits and pull requests in the GitHub repo.
+---
+
+## Data & Model Versioning, Experiment Tracking
+
+### `params.yaml`
+All training knobs live in `params.yaml`: `seed`, `split.test_size`, `cost.false_negative` / `cost.false_positive`, `cv.folds` / `cv.n_repeats`, `tune.n_trials` and the default hyperparameters of every model (`models`). `src/train.py` and `src/tune.py` read it via `src/params.py`; missing keys fall back to `config.py`. Tuned values (`models/tuned_hyperparameters.json`) still replace a default only when tuning adopted them against those same defaults.
+
+### DVC pipeline (`dvc.yaml`)
+```bash
+dvc repro            # prepare -> train, re-running only what changed
+dvc status           # which stage is stale (deps, params or outputs changed)
+dvc params diff      # params.yaml changes vs. HEAD
+dvc metrics show     # numbers from models/model_metadata.json
+```
+`prepare` builds `data/processed/telco_churn_cleaned.csv` from the raw CSV; `train` depends on it, the training code, `params.yaml` and `models/tuned_hyperparameters.json`, and writes `models/model_bundle.joblib` with `models/model_metadata.json` as its metrics file. Hashes are recorded in `dvc.lock` (commit it with the artifacts).
+
+The outputs are small (~1 MB CSV, ~80 KB bundle) and declared `cache: false`, so they stay in git: the Docker build and CI work from a plain checkout, no `dvc pull` needed.
+
+**Remote.** The default DVC remote is the local directory `../dvc-remote-telco` (next to the repo; `.dvc/config` stores it relative to `.dvc/`). It is used once an output moves to the DVC cache: drop `cache: false`, `git rm --cached <file>`, `dvc commit`, `dvc push`. To use shared storage instead, without committing credentials:
+```bash
+dvc remote add -d shared s3://my-bucket/telco-churn     # or gdrive://, azure://, ssh://
+dvc remote modify --local shared access_key_id ...      # goes to .dvc/config.local (gitignored)
+```
+
+### MLflow
+Every `python -m src.train` run is an MLflow run: the flattened `params.yaml`, the final component hyperparameters, test/train/CV metrics, the decision threshold and OOF cost, tags (`model_version`, git SHA, data SHA-256) and the bundle + metadata as artifacts. `python -m src.tune` logs one run per tuned model with a nested run per Optuna trial.
+
+Runs are stored locally in `mlruns/` (gitignored): `mlruns/mlflow.db` (SQLite; MLflow 3 refuses the bare `./mlruns` file backend by default) and `mlruns/artifacts/`.
+```bash
+mlflow ui --backend-store-uri sqlite:///mlruns/mlflow.db
+```
+Set `MLFLOW_TRACKING_URI` to log to a tracking server instead, `MLFLOW_DISABLED=1` (or `--no-mlflow`) to skip tracking. Without mlflow installed (the API image) training still runs, untracked.
 
 ---
 

@@ -3,7 +3,7 @@
 numpy==2.3.5
 pandas==2.3.3
 scikit-learn==1.8.0
-imblearn==0.0
+imbalanced-learn==0.14.2
 catboost==1.2.8
 statsmodels==0.14.6
 
@@ -27,6 +27,12 @@ ipykernel==7.1.0
 
 # Testing
 pytest==9.0.2
+httpx==0.28.1
+
+# MLOps: params, pipeline & experiment tracking
+pyyaml==6.0.4
+dvc==3.67.1
+mlflow==3.18.0
 
 # API & Deployment
 fastapi==0.129.0

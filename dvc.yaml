@@ -1,0 +1,55 @@
+# Reproducible pipeline:  dvc repro   (prepare -> train)
+#
+#   dvc repro             re-runs only the stages whose deps/params changed
+#   dvc params diff       params.yaml changes vs. the last commit
+#   dvc metrics show      flattened numbers from models/model_metadata.json
+#
+# Outputs use `cache: false`: the processed CSV (~1 MB) and the model bundle
+# (~80 KB) stay versioned in git, because the Docker image and CI need them
+# on a plain checkout (no `dvc pull`, no remote credentials). DVC still
+# tracks their hashes in dvc.lock, so `dvc status` flags stale artifacts.
+# Switch an output to the cache (drop `cache: false`, `git rm --cached` it,
+# `dvc push`) once it grows too large for git; the default remote is the
+# local directory ../dvc-remote-telco (see README "Data & model versioning").
+#
+# Hyperparameter tuning (python -m src.tune) is not a stage: it is slow and
+# run on demand. Its output, models/tuned_hyperparameters.json, is a train
+# dependency, so committing a new tuning result triggers retraining.
+
+stages:
+  prepare:
+    cmd: python -m src.prepare
+    deps:
+      - src/prepare.py
+      - src/data_preprocessing.py
+      - data/raw/teclo_custommer_churn.csv
+    outs:
+      - data/processed/telco_churn_cleaned.csv:
+          cache: false
+
+  train:
+    cmd: python -m src.train
+    deps:
+      - data/processed/telco_churn_cleaned.csv
+      - models/tuned_hyperparameters.json
+      - src/train.py
+      - src/params.py
+      - src/model_bundle.py
+      - src/model_selection.py
+      - src/evaluate.py
+      - src/calibration.py
+      - src/risk_bands.py
+      - src/data_preprocessing.py
+      - app/explainer.py
+    params:
+      - seed
+      - split
+      - cost
+      - cv
+      - models
+    outs:
+      - models/model_bundle.joblib:
+          cache: false
+    metrics:
+      - models/model_metadata.json:
+          cache: false

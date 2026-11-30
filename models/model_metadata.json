@@ -530,20 +530,20 @@
             "Random Forest": {
                 "roc_auc": {
                     "mean": 0.8324620304152179,
-                    "sd": 0.009197480886132297,
-                    "se": 0.0023747793532700946,
+                    "sd": 0.009197480886132302,
+                    "se": 0.002374779353270096,
                     "n_folds": 15
                 },
                 "pr_auc": {
                     "mean": 0.6440814913199369,
-                    "sd": 0.020362468577659616,
-                    "se": 0.005257566779263168,
+                    "sd": 0.020362468577659623,
+                    "se": 0.00525756677926317,
                     "n_folds": 15
                 },
                 "brier": {
                     "mean": 0.1397547455140614,
-                    "sd": 0.0038559021800117677,
-                    "se": 0.0009955896618526966,
+                    "sd": 0.0038559021800117664,
+                    "se": 0.0009955896618526962,
                     "n_folds": 15
                 }
             },
@@ -866,9 +866,9 @@
     },
     "target_variable": "Churn",
     "notes": "Components and hyperparameters are compared on train-only repeated CV (model_selection, hyperparameters); the test set is scored once (test_evaluation).",
-    "model_version": "20261130.114133-70dba9f8",
-    "training_date": "2026-11-30 11:41:33",
-    "git_sha": "1e02dbbae70238f8990ef109b5ee4090b95a2d70-dirty",
+    "model_version": "20261130.122746-70dba9f8",
+    "training_date": "2026-11-30 12:27:46",
+    "git_sha": "acb501f917a1ad3b9e834be35a17a4d05a97cbe1-dirty",
     "data_sha256": "70dba9f88348133a44bf5c14675610656ce79a98cba18e587769fb3e14e250f9",
     "library_versions": {
         "python": "3.11.7",

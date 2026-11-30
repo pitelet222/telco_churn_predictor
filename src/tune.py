@@ -22,6 +22,11 @@ file and uses a model's tuned parameters only when ``adopt`` is true and
 the recorded ``baseline_params`` still match the current defaults; the
 decision and its rationale are copied into model_metadata.json.
 
+Seed, CV folds and the number of trials default to ``params.yaml``
+(src/params.py). Each model's search is logged to MLflow (local ``mlruns/``)
+as a parent run with one nested run per Optuna trial, when mlflow is
+installed (src/tracking.py).
+
 Can be run as a script:
     python -m src.tune
     python -m src.tune --n-trials 50 --cv-folds 5
@@ -31,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -50,9 +56,12 @@ from src.model_selection import (
     repeated_cv,
     summarize_scores,
 )
+from src.params import flatten
+from src.tracking import optuna_callback, start_run
 from src.train import (
     ENSEMBLE_COMPONENTS,
     MODEL_CONFIGS,
+    PARAMS,
     TUNED_PARAMS_FILENAME,
     load_data,
     split_data,
@@ -68,7 +77,9 @@ MODELS_DIR = settings.MODELS_DIR
 SCORING = "average_precision"
 SELECTION_METRIC = "pr_auc"
 
-DEFAULT_N_TRIALS = 30
+DEFAULT_N_TRIALS = int(PARAMS["tune"]["n_trials"])
+DEFAULT_CV_FOLDS = int(PARAMS["cv"]["folds"])
+SEED = int(PARAMS["seed"])
 
 # Adopt tuned parameters only if the paired repeated-CV gain exceeds this
 # many standard errors.
@@ -190,6 +201,7 @@ def tune_model(
     cv_folds: int = settings.CV_FOLDS,
     random_state: int = settings.RANDOM_STATE,
     n_repeats: int = DEFAULT_N_REPEATS,
+    mlflow_trials: bool = False,
 ) -> dict[str, Any]:
     """Search, then decide on fresh repeated CV whether to adopt the result.
 
@@ -199,6 +211,9 @@ def tune_model(
     best-of-n on the search folds), baseline_params, tuned_overrides,
     best_params (baseline_params + tuned_overrides), selection, adopt,
     elapsed_seconds
+
+    ``mlflow_trials=True`` logs every trial as a nested MLflow run; it must
+    then be called inside an active run (see ``tune_all``).
     """
     space_fn = SEARCH_SPACES[name]
     cv = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=random_state)
@@ -213,7 +228,8 @@ def tune_model(
     study = optuna.create_study(direction="maximize", sampler=TPESampler(seed=random_state))
 
     start = time.time()
-    study.optimize(objective, n_trials=n_trials)
+    callback = optuna_callback(name) if mlflow_trials else None
+    study.optimize(objective, n_trials=n_trials, callbacks=[callback] if callback else None)
     overrides = dict(study.best_params)
     selection = select_tuned_params(
         name, X_train, y_train, overrides,
@@ -243,14 +259,28 @@ def tune_all(
     cv_folds: int = settings.CV_FOLDS,
     names: list[str] = ENSEMBLE_COMPONENTS,
     n_repeats: int = DEFAULT_N_REPEATS,
+    random_state: int = settings.RANDOM_STATE,
+    tracking_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Tune every model in ``names`` and return {model_name: result_dict}."""
     results = {}
     for name in names:
         logger.info("Tuning %s (%d trials, %d-fold CV)...", name, n_trials, cv_folds)
-        result = tune_model(
-            name, X_train, y_train, n_trials=n_trials, cv_folds=cv_folds, n_repeats=n_repeats,
-        )
+        with start_run(f"tune {name}", tracking_dir=tracking_dir) as run:
+            run.set_tags({"stage": "tune", "model": name})
+            run.log_params({"n_trials": n_trials, "cv_folds": cv_folds,
+                            "n_repeats": n_repeats, "random_state": random_state})
+            result = tune_model(
+                name, X_train, y_train, n_trials=n_trials, cv_folds=cv_folds,
+                random_state=random_state, n_repeats=n_repeats, mlflow_trials=run.active,
+            )
+            run.log_params(flatten(result["best_params"], prefix="best."))
+            run.log_metrics({
+                "search_cv_pr_auc": result["search_cv_pr_auc"],
+                "gain_mean": result["selection"]["gain_mean"],
+                "gain_se": result["selection"]["gain_se"],
+                "adopt": float(result["adopt"]),
+            })
         results[name] = result
         logger.info("%s: %s (%.1fs)", name, result["selection"]["rationale"], result["elapsed_seconds"])
     return results
@@ -271,7 +301,7 @@ def save_results(results: dict[str, dict[str, Any]], output_dir: Path = MODELS_D
 # ── Main entry point ─────────────────────────────────────────────────────────
 
 def run_tuning_pipeline(
-    n_trials: int = DEFAULT_N_TRIALS, cv_folds: int = settings.CV_FOLDS,
+    n_trials: int = DEFAULT_N_TRIALS, cv_folds: int = DEFAULT_CV_FOLDS,
 ) -> dict[str, dict[str, Any]]:
     """Tune every ensemble component on the training split and save the report.
 
@@ -283,10 +313,15 @@ def run_tuning_pipeline(
     logger.info("=" * 70)
 
     X, y = load_data()
-    X_train, X_test, y_train, _y_test = split_data(X, y)
+    X_train, X_test, y_train, _y_test = split_data(
+        X, y, test_size=float(PARAMS["split"]["test_size"]), random_state=SEED,
+    )
     logger.info("Train: %d | Test: %d (test is not used)", len(X_train), len(X_test))
 
-    results = tune_all(X_train, y_train, n_trials=n_trials, cv_folds=cv_folds)
+    results = tune_all(
+        X_train, y_train, n_trials=n_trials, cv_folds=cv_folds,
+        n_repeats=int(PARAMS["cv"]["n_repeats"]), random_state=SEED,
+    )
     save_results(results)
 
     logger.info("=" * 70)
@@ -298,7 +333,10 @@ def run_tuning_pipeline(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Hyperparameter tuning for ensemble components")
     parser.add_argument("--n-trials", type=int, default=DEFAULT_N_TRIALS, help="Optuna trials per model")
-    parser.add_argument("--cv-folds", type=int, default=settings.CV_FOLDS, help="CV folds for scoring")
+    parser.add_argument("--cv-folds", type=int, default=DEFAULT_CV_FOLDS, help="CV folds for scoring")
+    parser.add_argument("--no-mlflow", action="store_true", help="skip MLflow tracking")
     args = parser.parse_args()
+    if args.no_mlflow:
+        os.environ["MLFLOW_DISABLED"] = "1"
 
     run_tuning_pipeline(n_trials=args.n_trials, cv_folds=args.cv_folds)

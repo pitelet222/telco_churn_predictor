@@ -5,6 +5,7 @@ Entry point for the REST API.  Run with:
     uvicorn api.main:app --reload
 """
 
+import secrets
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -77,6 +78,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+def api_key_is_valid(provided: str | None, expected: str) -> bool:
+    """Constant-time comparison so response timing doesn't leak the key."""
+    if not provided or not expected:
+        return False
+    return secrets.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
 # ── API Key Authentication Middleware ───────────────────────────────────────
 # Only active when API_KEY is set in the environment.
 # Protects all endpoints except /health and /docs from unauthorized access.
@@ -88,7 +96,7 @@ if settings.API_KEY:
         exempt_paths = {"/health", "/docs", "/openapi.json", "/redoc", "/favicon.ico"}
         if request.url.path not in exempt_paths:
             api_key = request.headers.get("X-API-Key", "")
-            if api_key != settings.API_KEY:
+            if not api_key_is_valid(api_key, settings.API_KEY):
                 logger.warning(
                     "Rejected request to %s — invalid or missing API key",
                     request.url.path,

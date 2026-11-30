@@ -9,12 +9,9 @@ Covers:
     - Environment variable override works
 """
 
-import os
-import pytest
 from pathlib import Path
 
 from config import Settings, settings
-
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  DEFAULT VALUES

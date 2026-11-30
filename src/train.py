@@ -10,13 +10,21 @@ Every model is a ``Pipeline``: Logistic Regression standardizes its inputs
 inside the pipeline, the tree models take the features unscaled. Pipelines
 are refit per CV fold, so no scaler ever sees a validation fold.
 
+Training parameters (seed, split, costs, CV, model defaults) come from
+``params.yaml`` (src/params.py); ``dvc repro`` runs this as the ``train``
+stage of dvc.yaml. Each run is logged to MLflow (local ``mlruns/``, see
+src/tracking.py) when mlflow is installed.
+
 Can be run as a script:
     python -m src.train
+    python -m src.train --params params.yaml --no-mlflow
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -63,7 +71,10 @@ from src.model_selection import (
     repeated_cv,
     summarize_fold_scores,
 )
+from src.params import flatten, load_params
+from src.params import model_configs as merge_model_configs
 from src.risk_bands import compute_risk_bands
+from src.tracking import start_run
 
 # catboost 1.2.8 predates scikit-learn's __sklearn_tags__ API (sklearn >= 1.6),
 # so is_classifier(CatBoostClassifier()) fails with AttributeError. sklearn's
@@ -88,11 +99,13 @@ DATA_PATH = settings.DATA_PATH
 MODELS_DIR = settings.MODELS_DIR
 
 # ── Default hyper-parameters ─────────────────────────────────────────────────
-# These are the *defaults*. Tuned values live in models/tuned_hyperparameters.json
+# BASE_MODEL_CONFIGS are the code-level fallbacks; params.yaml (``models``
+# section, and ``seed`` as random_state) is merged over them to give
+# MODEL_CONFIGS, the *defaults* used by training and tuning. Tuned values live in models/tuned_hyperparameters.json
 # (written by src/tune.py) and replace a model's defaults only when the tuning
 # run marked them ``adopt`` (paired repeated-CV gain > 1 SE); see
 # load_tuned_configs().
-MODEL_CONFIGS: dict[str, tuple] = {
+BASE_MODEL_CONFIGS: dict[str, tuple] = {
     "Logistic Regression": (
         LogisticRegression,
         # liblinear in training *and* tuning, so tuned C / l1_ratio transfer
@@ -127,6 +140,9 @@ MODEL_CONFIGS: dict[str, tuple] = {
          "random_state": 42, "verbose": False, "allow_writing_files": False},
     ),
 }
+
+PARAMS: dict[str, Any] = load_params()
+MODEL_CONFIGS: dict[str, tuple] = merge_model_configs(BASE_MODEL_CONFIGS, PARAMS)
 
 # Components of the served soft-voting ensemble (saved in the model bundle
 # that app/churn_service.py loads). The training pipeline reports, on
@@ -441,6 +457,8 @@ def save_artifacts(
     test_evaluation: dict | None = None,
     data_sha256: str | None = None,
     training_date: datetime | None = None,
+    random_state: int = settings.RANDOM_STATE,
+    data_path: Path = DATA_PATH,
 ) -> dict[str, Any]:
     """Save the versioned model bundle and its ``model_metadata.json`` sidecar.
 
@@ -460,10 +478,10 @@ def save_artifacts(
     output_dir.mkdir(parents=True, exist_ok=True)
     training_date = training_date or datetime.now()
     if data_sha256 is None:
-        data_sha256 = file_sha256(DATA_PATH)
+        data_sha256 = file_sha256(data_path)
 
     weights = [round(1 / len(ENSEMBLE_COMPONENTS), 6)] * len(ENSEMBLE_COMPONENTS)
-    background = sample_background(X_train, n=BACKGROUND_SIZE, random_state=settings.RANDOM_STATE)
+    background = sample_background(X_train, n=BACKGROUND_SIZE, random_state=random_state)
 
     metadata = {
         "model_name": "Telco Customer Churn - Ensemble Predictor",
@@ -501,7 +519,7 @@ def save_artifacts(
             "stored_in": BUNDLE_FILENAME,
             "rows": len(background),
             "source": "random sample of unscaled training rows",
-            "random_state": settings.RANDOM_STATE,
+            "random_state": random_state,
         },
         "target_variable": "Churn",
         "notes": (
@@ -548,38 +566,105 @@ def _log_cv_table(report: dict[str, Any]) -> None:
     logger.info("Train-only %s (mean ± SD):\n%s", report["cv"], pd.DataFrame(rows).to_string(index=False))
 
 
-def run_training_pipeline(tuned_params_path: Path | None = None) -> None:
-    """Execute the full training pipeline end-to-end.
+def run_training_pipeline(
+    tuned_params_path: Path | None = None,
+    params: dict[str, Any] | Path | str | None = None,
+    data_path: Path | None = None,
+    output_dir: Path | None = None,
+    tracking_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Execute the full training pipeline end-to-end and return the saved bundle.
 
     Everything that *chooses* something (hyperparameters, threshold,
     calibration, risk bands) uses the training split only: repeated CV or
     out-of-fold predictions. The test split is scored once, at the end.
+
+    ``params`` is a params dict or a path to a params.yaml (default: the
+    project's params.yaml). The run is wrapped in an MLflow run (params,
+    metrics, decision threshold, bundle + metadata as artifacts) when mlflow
+    is available.
     """
+    if not isinstance(params, dict):
+        params = load_params(params)
+    data_path = Path(data_path) if data_path is not None else Path(DATA_PATH)
+    output_dir = Path(output_dir) if output_dir is not None else Path(MODELS_DIR)
+
+    with start_run("train", tracking_dir=tracking_dir) as run:
+        run.log_params(flatten({k: v for k, v in params.items() if k != "models"}))
+        run.set_tags({"stage": "train", "data_path": data_path.name})
+        bundle = _execute_pipeline(params, tuned_params_path, data_path, output_dir)
+
+        meta = bundle["metadata"]
+        run.log_params({
+            f"final.{name}.{key}": value
+            for name, final in meta["hyperparameters"].get("final_params", {}).items()
+            for key, value in final.items()
+        })
+        run.set_tags({
+            "model_version": bundle["model_version"],
+            "git_commit": meta.get("git_commit"),
+            "data_sha256": meta.get("data_sha256"),
+            "calibration_applied": (meta.get("calibration") or {}).get("applied"),
+        })
+        oof = meta["threshold_analysis"].get("oof_train", {})
+        run.log_metrics({
+            **{k: meta[k] for k in (
+                "test_roc_auc", "test_pr_auc", "test_brier", "test_accuracy",
+                "test_precision", "test_recall", "test_f1", "train_roc_auc",
+                "train_pr_auc", "roc_auc_gap", "pr_auc_gap", "cv_roc_auc_mean",
+                "cv_roc_auc_std", "cv_pr_auc_mean", "cv_pr_auc_std",
+            ) if k in meta},
+            "decision_threshold": meta["decision_threshold"],
+            "oof_cost_per_customer": oof.get("cost_per_customer"),
+            "oof_precision": oof.get("precision"),
+            "oof_recall": oof.get("recall"),
+        })
+        run.log_artifact(output_dir / BUNDLE_FILENAME, artifact_path="model")
+        run.log_artifact(output_dir / METADATA_FILENAME, artifact_path="model")
+    return bundle
+
+
+def _execute_pipeline(
+    params: dict[str, Any],
+    tuned_params_path: Path | None,
+    data_path: Path,
+    output_dir: Path,
+) -> dict[str, Any]:
+    seed = int(params["seed"])
+    test_size = float(params["split"]["test_size"])
+    cv_folds = int(params["cv"]["folds"])
+    n_repeats = int(params["cv"]["n_repeats"])
+    cost_fn = float(params["cost"]["false_negative"])
+    cost_fp = float(params["cost"]["false_positive"])
+
     logger.info("=" * 70)
     logger.info("TELCO CHURN – TRAINING PIPELINE")
     logger.info("=" * 70)
 
     # 1. Load data
-    logger.info("Loading data...")
-    X, y = load_data()
+    logger.info("Loading data from %s...", data_path)
+    X, y = load_data(data_path)
     logger.info("%d records, %d features", X.shape[0], X.shape[1])
 
-    data_sha256 = file_sha256(DATA_PATH) if Path(DATA_PATH).exists() else None
+    data_sha256 = file_sha256(data_path) if data_path.exists() else None
 
     # 2. Split (scaling happens inside each model pipeline)
-    logger.info("Splitting...")
-    X_train, X_test, y_train, y_test = split_data(X, y)
+    logger.info("Splitting (test_size=%.2f, seed=%d)...", test_size, seed)
+    X_train, X_test, y_train, y_test = split_data(X, y, test_size=test_size, random_state=seed)
     logger.info("Train: %d | Test: %d", len(X_train), len(X_test))
 
-    # 3. Hyperparameters: defaults, unless src/tune.py adopted tuned values
-    configs, hyperparameters = load_tuned_configs(tuned_params_path)
+    # 3. Hyperparameters: params.yaml defaults, unless src/tune.py adopted tuned values
+    base_configs = merge_model_configs(BASE_MODEL_CONFIGS, params)
+    configs, hyperparameters = load_tuned_configs(tuned_params_path, base_configs=base_configs)
     hyperparameters["final_params"] = {
         name: configs[name][1] for name in ENSEMBLE_COMPONENTS
     }
 
     # 4. Train-only model comparison (repeated stratified CV, mean ± SD)
     logger.info("Comparing models on train-only repeated CV...")
-    model_selection, _ = compare_models_cv(X_train, y_train, configs)
+    model_selection, _ = compare_models_cv(
+        X_train, y_train, configs, n_splits=cv_folds, n_repeats=n_repeats, random_state=seed,
+    )
     _log_cv_table(model_selection)
     evs = model_selection["ensemble_vs_best_single"]
     logger.info(
@@ -617,14 +702,13 @@ def run_training_pipeline(tuned_params_path: Path | None = None) -> None:
 
     # 6. Out-of-fold ensemble predictions on train: calibration check,
     # decision threshold and risk bands all come from these.
-    cost_fn, cost_fp = settings.COST_FALSE_NEGATIVE, settings.COST_FALSE_POSITIVE
-    logger.info("Building out-of-fold ensemble predictions (%d-fold)...", settings.CV_FOLDS)
-    oof_raw = oof_ensemble_proba(X_train, y_train, model_configs=configs)
+    logger.info("Building out-of-fold ensemble predictions (%d-fold)...", cv_folds)
+    oof_raw = oof_ensemble_proba(
+        X_train, y_train, n_splits=cv_folds, random_state=seed, model_configs=configs,
+    )
 
     # 6a. Calibration: one post-averaging calibrator, only if OOF ECE needs it
-    calibration_report, calibrator = assess_calibration(
-        y_train, oof_raw, random_state=settings.RANDOM_STATE,
-    )
+    calibration_report, calibrator = assess_calibration(y_train, oof_raw, random_state=seed)
     logger.info("Calibration: %s", calibration_report["reason"])
 
     def served_proba(models: dict, X_: pd.DataFrame) -> np.ndarray:
@@ -658,7 +742,7 @@ def run_training_pipeline(tuned_params_path: Path | None = None) -> None:
     proba_ensemble_train = served_proba(trained, X_train)
     test_at_threshold = evaluate_at_threshold(
         y_test, proba_ensemble, decision_threshold,
-        cost_fn=cost_fn, cost_fp=cost_fp, random_state=settings.RANDOM_STATE,
+        cost_fn=cost_fn, cost_fp=cost_fp, random_state=seed,
     )
     ci = test_at_threshold["ci"]
     for metric in ("roc_auc", "pr_auc", "brier", "cost_per_customer"):
@@ -676,7 +760,7 @@ def run_training_pipeline(tuned_params_path: Path | None = None) -> None:
     baselines = naive_baselines(
         y_test, (proba_ensemble >= decision_threshold).astype(int),
         rule_contact=rule_contact,
-        cost_fn=cost_fn, cost_fp=cost_fp, random_state=settings.RANDOM_STATE,
+        cost_fn=cost_fn, cost_fp=cost_fp, random_state=seed,
     )
     for name in ("contact_all", "contact_none", "m2m_tenure_lt_12"):
         if name not in baselines:
@@ -734,7 +818,7 @@ def run_training_pipeline(tuned_params_path: Path | None = None) -> None:
     )
 
     threshold_analysis = {
-        "selected_on": f"out-of-fold ensemble predictions on the training set ({settings.CV_FOLDS}-fold)",
+        "selected_on": f"out-of-fold ensemble predictions on the training set ({cv_folds}-fold)",
         "cost_false_negative": cost_fn,
         "cost_false_positive": cost_fp,
         "threshold": decision_threshold,
@@ -750,7 +834,7 @@ def run_training_pipeline(tuned_params_path: Path | None = None) -> None:
     # 8. L1 feature-selection diagnostic (separate from the deployed model)
     lr_params = configs["Logistic Regression"][1]
     l1_report = l1_feature_selection_report(
-        X_train, y_train, C=lr_params.get("C", 1.0), random_state=settings.RANDOM_STATE
+        X_train, y_train, C=lr_params.get("C", 1.0), random_state=seed
     )
     logger.info(
         "L1 feature selection: %d/%d features kept (C=%.2f)",
@@ -768,21 +852,35 @@ def run_training_pipeline(tuned_params_path: Path | None = None) -> None:
     }
 
     # 9. Save
-    logger.info("Saving artifacts...")
-    save_artifacts(
+    logger.info("Saving artifacts to %s...", output_dir)
+    bundle = save_artifacts(
         trained, ensemble_metrics, cv_summary, X_train, X_test,
         calibration_report=calibration_report, threshold_analysis=threshold_analysis,
         regularization=regularization, l1_feature_selection=l1_report,
         per_model_gaps=gap_reports, decision_threshold=decision_threshold,
         risk_bands=risk_bands, model_selection=model_selection,
         hyperparameters=hyperparameters, test_evaluation=test_evaluation,
-        data_sha256=data_sha256,
+        data_sha256=data_sha256, output_dir=output_dir, random_state=seed,
+        data_path=data_path,
     )
 
     logger.info("=" * 70)
     logger.info("TRAINING PIPELINE COMPLETE")
     logger.info("=" * 70)
+    return bundle
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Train the Telco churn ensemble.")
+    parser.add_argument("--params", type=Path, default=None, help="params.yaml path")
+    parser.add_argument("--data", type=Path, default=None, help="processed CSV path")
+    parser.add_argument("--output-dir", type=Path, default=None, help="where to write the bundle")
+    parser.add_argument("--no-mlflow", action="store_true", help="skip MLflow tracking")
+    args = parser.parse_args(argv)
+    if args.no_mlflow:
+        os.environ["MLFLOW_DISABLED"] = "1"
+    run_training_pipeline(params=args.params, data_path=args.data, output_dir=args.output_dir)
 
 
 if __name__ == "__main__":
-    run_training_pipeline()
+    main()

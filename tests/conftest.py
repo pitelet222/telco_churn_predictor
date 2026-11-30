@@ -7,7 +7,6 @@ under the tests/ directory — no imports needed.
 
 import pytest
 
-
 # ── Customer profile fixtures ──────────────────────────────────────────────
 
 
@@ -82,3 +81,16 @@ def minimal_customer() -> dict:
         "MonthlyCharges": 0.0,
         "TotalCharges": 0.0,
     }
+
+
+# ── Experiment tracking ────────────────────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def _no_mlflow_by_default(monkeypatch):
+    """Keep tests from writing MLflow runs into the project's mlruns/.
+
+    Tests that exercise tracking point MLFLOW_TRACKING_URI at a tmp dir and
+    delete MLFLOW_DISABLED themselves.
+    """
+    monkeypatch.setenv("MLFLOW_DISABLED", "1")

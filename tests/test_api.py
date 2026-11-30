@@ -463,3 +463,30 @@ class TestEdgeCases:
     def test_predict_returns_json_content_type(self, client, high_risk_customer):
         response = client.post("/predict", json=high_risk_customer)
         assert "application/json" in response.headers["content-type"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  API KEY CHECK
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestApiKeyIsValid:
+    """The key comparison is constant-time (secrets.compare_digest)."""
+
+    def test_matching_key(self):
+        from api.main import api_key_is_valid
+        assert api_key_is_valid("s3cret-key", "s3cret-key")
+
+    @pytest.mark.parametrize("provided", ["", None, "s3cret-kez", "s3cret-key ", "S3CRET-KEY"])
+    def test_rejects_wrong_or_missing_key(self, provided):
+        from api.main import api_key_is_valid
+        assert not api_key_is_valid(provided, "s3cret-key")
+
+    def test_empty_expected_never_matches(self):
+        from api.main import api_key_is_valid
+        assert not api_key_is_valid("", "")
+
+    def test_non_ascii_key(self):
+        from api.main import api_key_is_valid
+        assert api_key_is_valid("clé-ñ", "clé-ñ")
+        assert not api_key_is_valid("cle-n", "clé-ñ")

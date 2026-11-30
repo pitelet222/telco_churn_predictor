@@ -1,0 +1,4 @@
+# Development tooling on top of the full stack:
+#   pip install -r requirements-dev.txt
+-r requirements.txt
+ruff==0.17.6

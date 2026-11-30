@@ -36,3 +36,10 @@ logs/
 # Environment files (secrets — never bake into image)
 .env
 .env.example
+
+# MLOps state (local experiment store, DVC internals)
+mlruns/
+mlartifacts/
+*.db
+.dvc/
+dvc.lock
