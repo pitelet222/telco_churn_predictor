@@ -23,6 +23,7 @@ An end-to-end data science project that predicts customer churn for a telecommun
 - [REST API](#rest-api)
 - [Testing](#testing)
 - [CI/CD](#cicd)
+- [Data & Model Versioning, Experiment Tracking](#data--model-versioning-experiment-tracking)
 - [Installation & Setup](#installation--setup)
 - [Configuration](#configuration)
 - [Docker](#docker)
@@ -93,11 +94,10 @@ telco-churn-prediction/
 │   └── tableau/                  # Tableau-ready export
 │
 ├── models/                       # Trained model artifacts
-│   ├── logistic_regression.pkl
-│   ├── gradient_boosting.pkl
-│   ├── catboost_model.pkl
-│   ├── scaler.pkl                # StandardScaler (fitted on training data)
-│   └── model_metadata.json       # Performance metrics & model info
+│   ├── model_bundle.joblib       # Versioned bundle: LR (scaler+clf), GB, CatBoost pipelines,
+│   │                             #   feature names, threshold, risk bands, calibration,
+│   │                             #   SHAP background, lineage (model_version, git/data SHA, libs)
+│   └── model_metadata.json       # Human-readable sidecar: metrics, decisions & the same lineage
 │
 ├── notebooks/
 │   ├── 01_data_understanding.ipynb   # Initial data exploration
@@ -106,9 +106,12 @@ telco-churn-prediction/
 │   └── 04_modeling.ipynb             # Model training, evaluation & selection
 │
 ├── src/                          # Source modules
-│   ├── data_preprocessing.py
-│   ├── features.py
-│   ├── train.py
+│   ├── data_preprocessing.py     # Shared raw -> feature transform (training + API)
+│   ├── prepare.py                # python -m src.prepare: raw CSV -> processed CSV
+│   ├── params.py                 # Loads params.yaml (defaults from config.py)
+│   ├── tracking.py               # Optional MLflow runs (local mlruns/) + Optuna trial callback
+│   ├── train.py                  # python -m src.train (DVC stage "train")
+│   ├── tune.py                   # python -m src.tune (Optuna, on demand)
 │   └── evaluate.py
 │
 ├── scripts/
@@ -123,7 +126,9 @@ telco-churn-prediction/
 │   ├── test_log_config.py        # Logging tests
 │   └── test_train.py             # Training pipeline tests
 │
-├── .github/workflows/ci.yml     # GitHub Actions CI pipeline
+├── .github/workflows/ci.yml     # CI: ruff, unit tests, training smoke, API-only, docker smoke
+├── params.yaml                   # Training parameters (seed, split, costs, CV, model defaults)
+├── dvc.yaml / dvc.lock           # DVC pipeline prepare -> train and its recorded hashes
 ├── pyproject.toml                # Package metadata & editable install config
 ├── config.py                     # Centralized settings (Pydantic BaseSettings)
 ├── log_config.py                 # Rotating file + console logging
@@ -131,6 +136,7 @@ telco-churn-prediction/
 ├── docker-compose.yml            # One-command API deployment
 ├── requirements.txt              # Full dependencies (ML + app + API)
 ├── requirements-api.txt          # API-only dependencies (lighter image)
+├── requirements-dev.txt          # requirements.txt + ruff
 ├── reports/figures/              # Saved plots and visualizations
 ├── .env.example                  # Environment variable template
 └── README.md
@@ -140,7 +146,13 @@ telco-churn-prediction/
 
 ## Data Pipeline
 
-### 1. Data Cleaning (`02_data_cleaning.ipynb`)
+Rebuild the processed dataset from the raw CSV with `python -m src.prepare`.
+The transform lives in `src/data_preprocessing.py` and is the same function the
+API uses to encode each request, so training and serving features cannot drift.
+`tests/test_data_preprocessing.py` checks that it reproduces
+`data/processed/telco_churn_cleaned.csv` for every raw row.
+
+### 1. Data Cleaning (`02_data_cleaning.ipynb`, now `src/prepare.py`)
 - Converted `TotalCharges` from string to numeric
 - Handled 11 missing values (new customers with `tenure=0` → filled with 0)
 - Removed duplicate rows
@@ -158,8 +170,8 @@ telco-churn-prediction/
 | Feature | Formula | Purpose |
 |---|---|---|
 | `AvgMonthlyCharges` | TotalCharges / tenure | Average spending behavior |
-| `TenureGroup` | Binned into 0-1yr, 1-2yr, 2-4yr, 4-6yr | Capture non-linear tenure effects |
-| `TotalServices` | Count of active service subscriptions | Customer engagement indicator |
+| `TenureGroup` | Right-closed bins (0,12], (12,24], (24,48], (48,72] → 0-1yr (incl. tenure 0), 1-2yr, 2-4yr, 4-6yr | Capture non-linear tenure effects |
+| `TotalServices` | Count of the 7 add-on services (MultipleLines + 6 internet add-ons; PhoneService not counted) | Customer engagement indicator |
 
 ### 4. Final Dataset
 - **35 numerical features** (all encoded + engineered)
@@ -169,6 +181,26 @@ telco-churn-prediction/
 ---
 
 ## Model Performance
+
+### Deployed model (bundle `20261130.122746`, `dvc repro`)
+
+Source of truth: `models/model_metadata.json`. The decision threshold is chosen on **out-of-fold training predictions** (cost FN:FP = 5:1). The test set is scored only once.
+
+| Metric | Value |
+|---|---|
+| Test ROC-AUC | **0.848** |
+| Test PR-AUC | 0.662 |
+| CV ROC-AUC (train, repeated 5×3) | 0.849 ± 0.008 |
+| Train–test ROC-AUC gap | 0.017 |
+| Brier score | 0.134 |
+| Decision threshold (OOF) | **0.18** |
+| Recall @ threshold | **88.8%** |
+| Precision @ threshold | 46.4% |
+| Accuracy @ threshold | 69.8% |
+
+**Why these numbers changed:** the previous version picked its threshold (0.17) on the test set. That made the reported recall and precision optimistic. On top of that, the API encoded `TotalServices` and `TenureGroup` differently from training, so served predictions did not match the evaluated model. Both problems are fixed. Ranking quality is unchanged (ROC-AUC 0.848). The operating-point metrics are now honest out-of-sample estimates.
+
+The comparison tables below come from the original notebook run (threshold 0.5). They are kept as a model-selection reference.
 
 ### Models Evaluated
 
@@ -189,8 +221,20 @@ With ~26.5% churn, a trivial "nobody churns" classifier would already score ~73.
 ### Selected Model: Soft Voting Ensemble
 - **Strategy**: Average predicted probabilities from 3 best models
 - **Components**: Logistic Regression + Gradient Boosting + CatBoost
-- **Cross-validation**: 5-fold Stratified CV, ROC-AUC = 0.8479 ± 0.012
+- **Cross-validation**: train-only repeated stratified CV (5 × 3), mean ± SD of ROC-AUC / PR-AUC / Brier in `model_metadata.json` → `cv_ensemble` (older runs: 5-fold ROC-AUC = 0.8479 ± 0.012)
 - **Stability**: small train-test gap (ROC-AUC 0.886 → 0.847, Δ0.039; PR-AUC 0.750 → 0.659, Δ0.091) — mild overfitting, well within the range expected for a soft-voting ensemble of tree models
+
+### Model Selection & Hyperparameter Tuning (train only)
+Nothing is chosen on the test set. `compare_models_cv()` in `src/train.py` scores all 6 models and the ensemble on the **same** `RepeatedStratifiedKFold` folds of the training split (5 folds × 3 repeats) and reports ROC-AUC, PR-AUC and Brier as **mean ± SD** (`model_metadata.json` → `model_selection`, `cv_ensemble`). The ensemble is compared with the best single model by the paired per-fold PR-AUC difference (`ensemble_vs_best_single`). The per-model test table above is for reference only.
+
+`python -m src.tune` runs an Optuna search per ensemble component on stratified 5-fold CV PR-AUC, starting from the defaults in `MODEL_CONFIGS` (so Logistic Regression uses the same `liblinear` solver and `l1_ratio` parametrisation in tuning and training). The best trial is optimistic (best of 30 on the folds used to pick it), so `select_tuned_params()` re-scores the defaults and the tuned values on **fresh** repeated 5×3 folds (a different seed) and marks the tuned values `adopt: true` only if the mean paired PR-AUC gain is **more than 1 SE** (`src/model_selection.py`). `src/train.py` loads `models/tuned_hyperparameters.json` and uses a model's tuned values only when `adopt` is true and the recorded `baseline_params` still equal the current defaults; the decision and its rationale are stored in `model_metadata.json` → `hyperparameters`. Tuned values are no longer copied into the code by hand.
+
+### Test-Set Evaluation: CIs, Naive Baselines and Lift
+The test split is scored once, at the OOF-chosen threshold (`model_metadata.json` → `test_evaluation`):
+
+- **95% bootstrap CIs** (1,000 resamples) for ROC-AUC, PR-AUC, Brier and expected cost per customer.
+- **Naive policies** on the same customers: contact everyone, contact no one, and the business rule *month-to-month contract and tenure < 12 months*. Each one reports its cost per customer and the model's saving versus it, with a paired bootstrap CI (`cost_saving_vs_baseline`; a CI above 0 means the model is cheaper).
+- **Gains / lift table** for contacting the top 10%, 20% and 30% of scores: precision, share of all churners captured, and lift over the base churn rate.
 
 ### Why This Model?
 - All 6 models performed within 0.6% ROC-AUC of each other → data is highly linearly separable
@@ -198,17 +242,46 @@ With ~26.5% churn, a trivial "nobody churns" classifier would already score ~73.
 - Simple averaging is robust and fast for production inference
 
 ### Decision Threshold: Cost-Based Tuning
-At the default 0.5 cutoff, the ensemble only catches **50.80% of churners** (recall) — every missed churner is a false negative. Since acquiring a replacement customer costs an estimated 5-25x more than retaining one (see [Business Problem](#business-problem)), `find_optimal_threshold()` in `src/evaluate.py` searches for the cutoff that minimizes `COST_FALSE_NEGATIVE × FN + COST_FALSE_POSITIVE × FP` (defaults: 5.0 / 1.0, the conservative low end of that range).
+At the default 0.5 cutoff, the ensemble only catches about half of the churners (recall), and every missed churner is a false negative. Acquiring a replacement customer costs an estimated 5-25x more than retaining one (see [Business Problem](#business-problem)), so `find_optimal_threshold()` in `src/evaluate.py` searches for the cutoff that minimizes `COST_FALSE_NEGATIVE × FN + COST_FALSE_POSITIVE × FP` (defaults: 5.0 / 1.0, the conservative low end of that range).
 
-| Threshold | Accuracy | Precision | Recall | F1 |
-|---|---|---|---|---|
-| 0.50 (naive) | 80.22% | 66.74% | 50.80% | 0.577 |
-| **0.19 (cost-optimal, deployed)** | 70.85% | 47.35% | **87.52%** | 0.615 |
+The threshold is **chosen on out-of-fold predictions from the training set, never on the test set**:
 
-`CHURN_THRESHOLD=0.19` is the deployed default (see [Configuration](#configuration)) — it trades precision for a near-doubling of recall, catching most at-risk customers at the cost of more (cheaper) unnecessary retention offers. Re-run `python -m src.train` to recompute this analysis (written to `models/model_metadata.json` → `threshold_analysis`); tune `COST_FALSE_NEGATIVE`/`COST_FALSE_POSITIVE` to match actual retention-offer economics.
+1. `oof_ensemble_proba()` in `src/train.py` runs `cross_val_predict` (5-fold stratified) for each ensemble component and averages the probabilities.
+2. `select_decision_threshold()` picks the cost-minimizing cutoff on those OOF probabilities.
+3. `evaluate_at_threshold()` scores the test set **once** at that fixed cutoff, with 95% bootstrap CIs for cost per customer, precision, recall, ROC-AUC, PR-AUC and Brier.
+
+The chosen cutoff is saved as `decision_threshold` in `models/model_metadata.json`, and the OOF and test numbers are saved under `threshold_analysis`. The API reads the cutoff from there, so it always matches the artifacts it was tuned for. `CHURN_THRESHOLD` is only an optional override, and the service logs a warning when it differs from the trained value. Re-run `python -m src.train` to recompute it, and tune `COST_FALSE_NEGATIVE`/`COST_FALSE_POSITIVE` to match actual retention-offer economics.
+
+### Risk Bands vs. Retention Flag
+`/predict` returns two separate signals:
+
+| Field | Meaning | Source |
+|---|---|---|
+| `retention_flag` | **The decision**: `churn_probability >= decision_threshold` (cost-optimal cutoff above). Use this to decide whether to act. | `decision_threshold` |
+| `risk_level` | **A relative band**: where the score ranks among the out-of-fold ensemble scores of the training set. Low = bottom 50%, Medium = 50th–75th percentile, High = 75th–90th, Very High = top 10%. | `model_metadata.json` → `risk_bands` |
+
+`src/risk_bands.py` computes the band cutoffs in `src/train.py` from the same OOF predictions used for the threshold (never the test set), and also stores the OOF score deciles and each band's share and observed OOF churn rate (`risk_bands.oof_band_summary`), as a check that the bands are ordered by actual churn. The old bands were multiples of the threshold (0.5×, 1×, 1.5×), so with a low cost-optimal cutoff most customers landed in "High"/"Very High". The bands and the flag can disagree: with a 5:1 cost ratio the cutoff can sit below the median score, so a "Low"-band customer can still be flagged. Metadata written before `risk_bands` existed falls back to the old rule with a warning until you retrain.
 
 ### Probability Calibration
-Tree ensembles (Gradient Boosting, CatBoost) tend to be overconfident. `src/train.py` fits an isotonic `CalibratedClassifierCV` for both during training and reports the Brier score before/after (`model_metadata.json` → `calibration`) — currently a diagnostic only; the deployed `gradient_boosting.pkl`/`catboost_model.pkl` stay uncalibrated because `app/churn_service.py` builds a SHAP `TreeExplainer` directly from those artifacts.
+Calibration is checked on what is actually served, the **averaged** ensemble probability, using the out-of-fold training predictions (`src/calibration.py`): a 10-bin reliability table, expected calibration error (ECE), max calibration error and Brier score (`model_metadata.json` → `calibration.oof_uncalibrated`; the test-set reliability table is in `test_evaluation.reliability`).
+
+- If the OOF ECE is at most 0.02, the probabilities are served as they are (`calibration.applied: false`). The current ensemble has OOF ECE ≈ 0.012, so no calibrator is used.
+- Otherwise a single Platt calibrator is cross-fitted on the OOF scores and kept only if it lowers the OOF Brier score. It is then applied **after averaging**, both in training (before the threshold and risk bands are chosen) and in `app/churn_service.py`. Platt scaling is monotone, so rankings, ROC-AUC, PR-AUC and gains do not change. SHAP values still explain the averaged, uncalibrated score.
+
+The earlier per-component isotonic calibration (a diagnostic whose models were never deployed) has been removed.
+
+### SHAP Explanations of the Served Ensemble
+The risk factors returned by `/predict` explain the probability the API actually serves: the weighted soft-voting average of Logistic Regression, Gradient Boosting and CatBoost. `app/explainer.py` computes per-component SHAP values in **probability** space and combines them with the ensemble weights from `model_metadata.json`:
+
+- Gradient Boosting and CatBoost: `shap.TreeExplainer(model_output="probability", feature_perturbation="interventional")` against a background set (exact).
+- Logistic Regression: interventional SHAP of `sigmoid(log-odds)`, estimated with vectorised, fixed-seed antithetic permutation sampling (exactly additive, deterministic, error of a few tenths of a percentage point). `LinearExplainer` alone would only explain the log-odds.
+
+For every prediction, `base_value + sum(SHAP values) = served churn probability`, where `base_value` is the ensemble's mean probability over the background set, so each factor is reported in **percentage points of churn probability**. The background is 100 unscaled training rows, sampled with `RANDOM_STATE` and stored in `models/model_bundle.joblib`; each component pipeline's own preprocessing (the Logistic Regression scaler) is applied to the background and the request before its final estimator is explained. The explainer is built once at API startup and takes a few tens of milliseconds per request. If shap cannot be loaded, `/predict` falls back to the manual EDA rules (`risk_source: "manual"`).
+
+SHAP values are **attributions of the model's score, not causal effects**: "Customer tenure: 3 months, +18 pp" means the model associates that value with a higher score for this customer relative to the background average, not that this customer's churn would drop by 18 points if something changed.
+
+### Model What-If (Not Causal)
+`/predict` also returns `model_what_if`: the customer re-scored by the same ensemble with only `Contract` changed (`app/churn_service.py` → `model_what_if`), e.g. for the high-risk test customer (`tests/conftest.py`, current artifacts) `Month-to-month -> Two year: 64.8% -> 35.7% (-29.1 pp)`. Every other field (tenure, charges, ...) is held fixed, and the model learned from observational data in which customers who chose long contracts differ in many unrecorded ways, so this is a property of the model, **not the expected effect of offering a contract**. The LLM receives it under the heading "Model what-if (not causal)" and is instructed to quote it only with that label. Measuring what a retention offer actually does requires an A/B test, or an uplift model (e.g. a two-model/T-learner or `causalml`) trained on data where the offer was randomised.
 
 ### Bias-Variance: Train-Test Gap & Regularization
 `compute_overfitting_gap()` in `src/evaluate.py` compares train vs. test ROC-AUC/PR-AUC for every model and the ensemble, logging the gap to `model_metadata.json` → `per_model_train_test_gap` / `ensemble` (`roc_auc_gap`, `pr_auc_gap`) on every training run:
@@ -225,7 +298,7 @@ Tree ensembles (Gradient Boosting, CatBoost) tend to be overconfident. `src/trai
 
 Logistic Regression generalizes best (smallest gap, by far), while Random Forest overfits the most (near-perfect train scores, worst test scores) — consistent with its lack of early stopping or strong regularization. The ensemble's gap sits between its components, dragged up mainly by the tree models.
 
-The deployed Logistic Regression uses **L2 (ridge) regularization** (`C=1.0, penalty="l2"`, see `MODEL_CONFIGS` in `src/train.py`) — this hyperparameter pair is logged to `model_metadata.json` → `regularization` on every run. As a separate diagnostic, `l1_feature_selection_report()` fits an **L1 (lasso)** Logistic Regression (`C=1.0`) over the same 35 features for embedded feature selection (`model_metadata.json` → `l1_feature_selection`); it zeroes out 3 of 35 features as redundant: `Partner`, `MonthlyCharges`, `TotalServices` (the latter two are likely correlated with other charge/service-count features — see [Feature Engineering](#data-pipeline)). This does not change the deployed model — it's informational only.
+The deployed Logistic Regression uses **L2 (ridge) regularization** (`solver="liblinear", C=1.0, l1_ratio=0.0`, see `MODEL_CONFIGS` in `src/train.py`; `penalty` is deprecated since scikit-learn 1.8) — this hyperparameter pair is logged to `model_metadata.json` → `regularization` on every run. As a separate diagnostic, `l1_feature_selection_report()` fits an **L1 (lasso)** Logistic Regression (`C=1.0`) over the same 35 features for embedded feature selection (`model_metadata.json` → `l1_feature_selection`); it zeroes out 3 of 35 features as redundant: `Partner`, `MonthlyCharges`, `TotalServices` (the latter two are likely correlated with other charge/service-count features — see [Feature Engineering](#data-pipeline)). This does not change the deployed model — it's informational only.
 
 ---
 
@@ -240,11 +313,13 @@ User fills customer form (sidebar)
         ↓
 churn_service.py → encodes features → scales → 3 models predict → average probability
         ↓
-Returns: churn_probability, risk_level, risk_factors, customer_summary
+Returns: churn_probability, risk_level (OOF band), retention_flag, risk_factors,
+         model_what_if (not causal), customer_summary
         ↓
 llm_client.py → sends prediction context to GPT-4o-mini (retention specialist persona)
         ↓
 GPT generates: risk explanation + 2-3 retention actions + agent script
+               (factors framed as associations; no invented effect sizes)
         ↓
 app.py renders everything in Streamlit chat UI (supports follow-up questions)
 ```
@@ -252,7 +327,7 @@ app.py renders everything in Streamlit chat UI (supports follow-up questions)
 ### Features
 - **Real-time churn scoring**: Fill customer profile → instant prediction
 - **Risk factor detection**: Highlights specific churn drivers (contract type, payment method, tenure, etc.)
-- **AI retention advice**: GPT generates personalised strategies with estimated impact
+- **AI retention advice**: GPT generates personalised strategies. The prompt forbids invented effect sizes ("reduces churn by X%"): risk factors are presented as associations, and the only numbers it may quote are the labelled model what-if re-scores
 - **Agent scripts**: Ready-to-use phrases for customer conversations
 - **Multi-turn chat**: Follow-up questions like "What if we offer a 1-year contract?"
 - **General chat mode**: Ask about churn KPIs and retention best practices without a customer loaded
@@ -276,27 +351,27 @@ A **FastAPI REST service** that exposes the churn prediction model over HTTP, al
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/health` | Liveness probe — returns `{"status": "ok", "version": "1.0.0"}` |
+| `GET` | `/health` | Liveness probe — returns `{"status": "ok", "version": "1.0.0", "model_version": "..."}` (`"degraded"` with `model_version: null` if the model bundle cannot be loaded) |
 | `GET` | `/model/metadata` | Training metrics, model components, and training date |
-| `POST` | `/predict` | Accepts a customer profile, returns churn probability + risk level + SHAP factors |
+| `POST` | `/predict` | Accepts a customer profile, returns churn probability + risk band + retention flag + SHAP factors + model what-if (not causal) |
 | `POST` | `/advice` | Runs prediction + calls GPT for personalised retention strategies |
 
 ### Architecture
 ```
 Client (any app) → POST /predict → schemas.py validates input
-     → churn_service.py encodes + scales + 3-model ensemble → PredictionResponse
+     → churn_service.py encodes + 3-pipeline ensemble (model_bundle.joblib) → PredictionResponse (incl. model_version)
 
 Client → POST /advice → prediction step above
      → llm_client.py sends context to GPT → AdviceResponse (prediction + advice)
 ```
 
 ### Key Design Decisions
-- **Model preloading**: Artifacts load at startup (lifespan handler), so the first request isn't slow
+- **Model preloading**: The model bundle loads at startup (lifespan handler), so the first request isn't slow; its feature names are checked against the serving schema and library version drift is logged as a warning
 - **No logic duplication**: Routers call the same `predict_churn()` and `get_retention_advice()` used by Streamlit
 - **Async /advice**: The advice endpoint uses `AsyncOpenAI` for non-blocking LLM calls under load
 - **API key auth**: Optional `X-API-Key` header middleware — activated when `API_KEY` is set in environment
-- **Strict validation**: `Literal` types reject invalid inputs before they reach the model (e.g., `"Contract": "Weekly"` → 422)
-- **Structured errors**: 422 for validation, 500 for model failures, 502 for LLM failures
+- **Strict validation**: `Literal` types reject invalid inputs before they reach the model (e.g., `"Contract": "Weekly"` → 422), and a `model_validator` rejects profiles the training data never contains: `MultipleLines` must be `"No phone service"` exactly when `PhoneService` is `"No"`, the six internet add-ons must be `"No internet service"` exactly when `InternetService` is `"No"`, and `TotalCharges` must lie within 0.5x–2x `MonthlyCharges × tenure` (at most 2x `MonthlyCharges` when tenure is 0)
+- **Structured errors**: 422 for validation, 500 for model failures, 502 for LLM failures; 5xx bodies are generic and the details only go to the log
 - **CORS with production warning**: `API_CORS_ORIGINS=["*"]` by default; logs a warning if left open in production
 - **Interactive docs**: Auto-generated Swagger UI at `/docs`
 
@@ -317,6 +392,7 @@ The project includes **172 tests** covering the core logic, configuration, loggi
 |---|---|---|
 | `test_api.py` | 40 | All 4 API endpoints, input validation (422s), error handling, edge cases |
 | `test_churn_service.py` | ~40 | Feature encoding, prediction pipeline, SHAP, fallback rules, summaries |
+| `test_explainer.py` | ~13 | Ensemble SHAP additivity (base + sum = served probability), LR SHAP vs brute-force Shapley, latency |
 | `test_config.py` | ~18 | Default values, types, path validation, env overrides |
 | `test_evaluate.py` | ~12 | Metrics computation, confusion matrix, ROC, model comparison |
 | `test_log_config.py` | ~10 | Handler setup, file creation, log writing, suppression |
@@ -338,14 +414,56 @@ python -m pytest tests/ -v --tb=short
 
 ## CI/CD
 
-The project uses **GitHub Actions** to run the full test suite automatically on every push and pull request to `master`.
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull request to `master`:
 
-### Pipeline (`.github/workflows/ci.yml`)
-```
-Push to master → GitHub spins up Ubuntu VM → Installs Python 3.13 + dependencies → Runs pytest (172 tests) → Reports pass/fail
+| Job | What it checks |
+|---|---|
+| `lint` | `ruff check .` (config in `pyproject.toml`, notebooks excluded) |
+| `unit-tests` | Full stack from `requirements.txt` on Linux, `pytest -m "not smoke"` (SHAP tests run here; they skip on hosts where SHAP's native DLL is blocked) |
+| `training-smoke` | `pytest -m smoke`: trains the real pipeline on a 300-row stratified sample, checks the bundle round-trips, the test PR-AUC clears 0.40 and the MLflow run is logged; then `dvc dag` |
+| `api-only` | Only `requirements-api.txt` (what the image installs) + pytest/httpx: API, churn service, bundle, explainer and train/serve parity tests |
+| `docker-smoke` | `docker build`, run the container, wait for `GET /health` = `ok`, `POST /predict` returns a probability and `model_version` |
+
+Run the same checks locally:
+```bash
+pip install -r requirements-dev.txt
+ruff check .
+python -m pytest -m "not smoke"     # unit tests
+python -m pytest -m smoke           # ~1-2 min end-to-end training smoke test
 ```
 
-Results are visible as ✅/❌ on commits and pull requests in the GitHub repo.
+---
+
+## Data & Model Versioning, Experiment Tracking
+
+### `params.yaml`
+All training knobs live in `params.yaml`: `seed`, `split.test_size`, `cost.false_negative` / `cost.false_positive`, `cv.folds` / `cv.n_repeats`, `tune.n_trials` and the default hyperparameters of every model (`models`). `src/train.py` and `src/tune.py` read it via `src/params.py`; missing keys fall back to `config.py`. Tuned values (`models/tuned_hyperparameters.json`) still replace a default only when tuning adopted them against those same defaults.
+
+### DVC pipeline (`dvc.yaml`)
+```bash
+dvc repro            # prepare -> train, re-running only what changed
+dvc status           # which stage is stale (deps, params or outputs changed)
+dvc params diff      # params.yaml changes vs. HEAD
+dvc metrics show     # numbers from models/model_metadata.json
+```
+`prepare` builds `data/processed/telco_churn_cleaned.csv` from the raw CSV; `train` depends on it, the training code, `params.yaml` and `models/tuned_hyperparameters.json`, and writes `models/model_bundle.joblib` with `models/model_metadata.json` as its metrics file. Hashes are recorded in `dvc.lock` (commit it with the artifacts).
+
+The outputs are small (~1 MB CSV, ~80 KB bundle) and declared `cache: false`, so they stay in git: the Docker build and CI work from a plain checkout, no `dvc pull` needed.
+
+**Remote.** The default DVC remote is the local directory `../dvc-remote-telco` (next to the repo; `.dvc/config` stores it relative to `.dvc/`). It is used once an output moves to the DVC cache: drop `cache: false`, `git rm --cached <file>`, `dvc commit`, `dvc push`. To use shared storage instead, without committing credentials:
+```bash
+dvc remote add -d shared s3://my-bucket/telco-churn     # or gdrive://, azure://, ssh://
+dvc remote modify --local shared access_key_id ...      # goes to .dvc/config.local (gitignored)
+```
+
+### MLflow
+Every `python -m src.train` run is an MLflow run: the flattened `params.yaml`, the final component hyperparameters, test/train/CV metrics, the decision threshold and OOF cost, tags (`model_version`, git SHA, data SHA-256) and the bundle + metadata as artifacts. `python -m src.tune` logs one run per tuned model with a nested run per Optuna trial.
+
+Runs are stored locally in `mlruns/` (gitignored): `mlruns/mlflow.db` (SQLite; MLflow 3 refuses the bare `./mlruns` file backend by default) and `mlruns/artifacts/`.
+```bash
+mlflow ui --backend-store-uri sqlite:///mlruns/mlflow.db
+```
+Set `MLFLOW_TRACKING_URI` to log to a tracking server instead, `MLFLOW_DISABLED=1` (or `--no-mlflow`) to skip tracking. Without mlflow installed (the API image) training still runs, untracked.
 
 ---
 
@@ -388,7 +506,7 @@ The app will open at `http://localhost:8501`.
 ### Streamlit Chatbot
 1. **Fill in customer details** in the sidebar (gender, tenure, contract, services, charges, etc.)
 2. Click **"🔍 Predict Churn Risk"**
-3. View the **churn probability**, **risk level** (Low/Medium/High/Very High), and **risk factors**
+3. View the **churn probability**, **risk band** (Low/Medium/High/Very High, relative to training scores), the **retention action flag** (score ≥ decision threshold), the **risk factors** and the **model what-if (not causal)** contract re-scores
 4. Read the **AI-generated retention strategy** with specific actions and an agent script
 5. Ask **follow-up questions** in the chat (e.g., "What discount should we offer?")
 
@@ -416,7 +534,8 @@ customer = {
 
 response = requests.post("http://127.0.0.1:8000/predict", json=customer)
 print(response.json())
-# → {"churn_probability": 0.7576, "risk_level": "Very High", ...}
+# → {"churn_probability": 0.7576, "risk_level": "Very High", "retention_flag": true,
+#    "decision_threshold": 0.18, "model_what_if": [...], ...}
 ```
 
 ---
@@ -430,7 +549,7 @@ All settings live in `config.py` (Pydantic `BaseSettings`). They can be overridd
 | `OPENAI_API_KEY` | `""` | Required for chatbot & /advice endpoint |
 | `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model name |
 | `ENVIRONMENT` | `development` | `development` \| `staging` \| `production` |
-| `CHURN_THRESHOLD` | `0.19` | Classification cutoff (cost-optimal default; lower → higher recall) |
+| `CHURN_THRESHOLD` | unset | Optional override of the trained `decision_threshold` in `model_metadata.json` (a warning is logged on mismatch) |
 | `COST_FALSE_NEGATIVE` | `5.0` | Relative cost of a missed churner — used by `find_optimal_threshold()` |
 | `COST_FALSE_POSITIVE` | `1.0` | Relative cost of an unneeded retention offer — used by `find_optimal_threshold()` |
 | `API_KEY` | `""` | If set, all API requests require `X-API-Key` header |
@@ -452,7 +571,7 @@ docker compose up --build -d
 
 # Check it's running
 curl http://localhost:8000/health
-# → {"status": "ok", "version": "1.0.0"}
+# → {"status": "ok", "version": "1.0.0", "model_version": "20261130.114133-70dba9f8"}
 
 # Stop
 docker compose down

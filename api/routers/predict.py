@@ -23,4 +23,4 @@ def predict(customer: CustomerInput) -> PredictionResponse:
         return PredictionResponse(**result)
     except Exception as exc:
         logger.exception("Prediction failed")
-        raise HTTPException(status_code=500, detail=f"Prediction error: {exc}")
+        raise HTTPException(status_code=500, detail="Internal error during prediction") from exc

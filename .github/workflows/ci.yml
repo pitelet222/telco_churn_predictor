@@ -6,23 +6,115 @@ on:
   pull_request:
     branches: [master]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  MLFLOW_DISABLED: "1"          # tests that need tracking re-enable it into a tmp dir
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.11"
+      - name: Install ruff
+        run: pip install ruff==0.17.6
+      - name: Ruff
+        run: ruff check .
 
+  unit-tests:
+    # Full stack (requirements.txt). SHAP's native extension loads on Linux,
+    # so the SHAP tests that skip on locked-down Windows hosts run here.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: pip install -r requirements.txt
+      - name: Unit tests
+        run: python -m pytest tests/ -m "not smoke" -q --tb=short
 
-      - name: Run tests
-        run: python -m pytest tests/ -v --tb=short
+  training-smoke:
+    # End-to-end training on a 300-row sample: the bundle must round-trip and
+    # the ensemble must clear a modest PR-AUC floor (tests/test_smoke_training.py).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Training smoke test
+        run: python -m pytest tests/ -m smoke -q --tb=short
+      - name: DVC pipeline is well-formed
+        run: dvc dag
+
+  api-only:
+    # Only the serving dependencies (what the Docker image installs): the API
+    # and the train/serve parity tests must pass without the training stack.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"     # same as the Dockerfile
+          cache: pip
+          cache-dependency-path: requirements-api.txt
+      - name: Install API dependencies
+        run: pip install -r requirements-api.txt pytest==9.0.2 httpx==0.28.1
+      - name: API and parity tests
+        run: >
+          python -m pytest -q --tb=short
+          tests/test_api.py
+          tests/test_churn_service.py
+          tests/test_data_preprocessing.py
+          tests/test_model_bundle.py
+          tests/test_explainer.py
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t churnguard-api:ci .
+      - name: Run container
+        run: docker run -d --name churnguard -p 8000:8000 churnguard-api:ci
+      - name: Wait for /health
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:8000/health > health.json; then
+              cat health.json; echo
+              grep -q '"status":"ok"' health.json && exit 0
+            fi
+            sleep 2
+          done
+          docker logs churnguard
+          exit 1
+      - name: POST /predict
+        run: |
+          curl -fsS -X POST http://localhost:8000/predict \
+            -H "Content-Type: application/json" \
+            -d '{"gender":"Female","SeniorCitizen":"No","Partner":"No","Dependents":"No",
+                 "tenure":3,"PhoneService":"Yes","MultipleLines":"No",
+                 "InternetService":"Fiber optic","OnlineSecurity":"No","OnlineBackup":"No",
+                 "DeviceProtection":"No","TechSupport":"No","StreamingTV":"No",
+                 "StreamingMovies":"No","Contract":"Month-to-month",
+                 "PaymentMethod":"Electronic check","PaperlessBilling":"Yes",
+                 "MonthlyCharges":75.0,"TotalCharges":225.0}' > predict.json
+          cat predict.json; echo
+          python3 -c "import json; r = json.load(open('predict.json')); p = r['churn_probability']; assert 0.0 <= p <= 1.0, r; assert r['model_version'], r"
+      - name: Container logs
+        if: always()
+        run: docker logs churnguard || true

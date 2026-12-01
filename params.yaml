@@ -1,0 +1,54 @@
+# Training parameters: the single source of truth for src/train.py and
+# src/tune.py. DVC tracks this file (dvc.yaml -> train.params), so
+# `dvc params diff` / `dvc repro` see every change here.
+#
+# Keys missing from this file fall back to the defaults in config.py
+# (RANDOM_STATE, TEST_SIZE, CV_FOLDS, COST_FALSE_NEGATIVE/POSITIVE) and in
+# src/train.py MODEL_CONFIGS.
+
+seed: 42                 # random_state for split, CV folds, models, bootstrap
+
+split:
+  test_size: 0.3         # stratified hold-out fraction, scored once
+
+cost:                    # relative business costs for the decision threshold
+  false_negative: 5.0    # missed churner
+  false_positive: 1.0    # unneeded retention offer
+
+cv:
+  folds: 5               # StratifiedKFold folds (OOF threshold/calibration, tuning)
+  n_repeats: 3           # RepeatedStratifiedKFold repeats (model comparison, adoption rule)
+
+tune:
+  n_trials: 30           # Optuna trials per ensemble component
+
+# Default hyperparameters (merged over MODEL_CONFIGS in src/train.py).
+# Tuned values from models/tuned_hyperparameters.json replace these only
+# when the tuning run marked them `adopt` against these same defaults.
+models:
+  Logistic Regression:
+    solver: liblinear
+    C: 1.0
+    l1_ratio: 0.0
+    max_iter: 1000
+  Random Forest:
+    n_estimators: 100
+    max_depth: 15
+  Gradient Boosting:
+    n_estimators: 100
+    max_depth: 5
+    learning_rate: 0.1
+    n_iter_no_change: 10
+  XGBoost:
+    n_estimators: 100
+    max_depth: 5
+    learning_rate: 0.1
+  LightGBM:
+    n_estimators: 100
+    max_depth: 5
+    learning_rate: 0.1
+    num_leaves: 31
+  CatBoost:
+    iterations: 100
+    depth: 5
+    learning_rate: 0.1

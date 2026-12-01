@@ -4,3 +4,14 @@ __pycache__/
 .ipynb_checkpoints/
 logs/
 *.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+mlruns/
+mlartifacts/
+*.db
+*.sqlite
+
+# DVC local cache/remote never live in the repo (see .dvc/.gitignore)
+/dvc-remote*/

@@ -5,16 +5,17 @@ Entry point for the REST API.  Run with:
     uvicorn api.main:app --reload
 """
 
-from contextlib import asynccontextmanager
+import secrets
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from api.routers import advice, health, predict
 from config import settings
 from log_config import get_logger
-from api.routers import health, predict, advice
 
 logger = get_logger(__name__)
 
@@ -23,10 +24,17 @@ logger = get_logger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Pre-load model artifacts so the first request isn't slow."""
-    logger.info("Loading model artifacts at startup …")
-    from app.churn_service import _load_artifacts
-    _load_artifacts()
+    """Pre-load the model bundle and the SHAP explainer so requests stay fast."""
+    logger.info("Loading model bundle at startup …")
+    from app.churn_service import get_bundle, get_explainer
+    bundle = get_bundle()
+    logger.info("Serving model_version=%s", bundle["model_version"])
+    try:
+        get_explainer()
+    except Exception as exc:  # noqa: BLE001 - predictions still work without SHAP
+        logger.warning(
+            "SHAP explainer unavailable (%s); risk factors will use manual rules", exc
+        )
     logger.info("Model artifacts ready — API is live")
     yield
     logger.info("API shutting down")
@@ -44,6 +52,16 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# ── Errors ──────────────────────────────────────────────────────────────────
+# Anything unhandled becomes a generic 500: the details go to the log, never
+# to the client.
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.error("Unhandled error on %s %s", request.method, request.url.path, exc_info=exc)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
 # ── CORS ────────────────────────────────────────────────────────────────────
 # In production, lock down origins instead of allowing "*"
 cors_origins = settings.API_CORS_ORIGINS
@@ -60,6 +78,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+def api_key_is_valid(provided: str | None, expected: str) -> bool:
+    """Constant-time comparison so response timing doesn't leak the key."""
+    if not provided or not expected:
+        return False
+    return secrets.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
 # ── API Key Authentication Middleware ───────────────────────────────────────
 # Only active when API_KEY is set in the environment.
 # Protects all endpoints except /health and /docs from unauthorized access.
@@ -71,7 +96,7 @@ if settings.API_KEY:
         exempt_paths = {"/health", "/docs", "/openapi.json", "/redoc", "/favicon.ico"}
         if request.url.path not in exempt_paths:
             api_key = request.headers.get("X-API-Key", "")
-            if api_key != settings.API_KEY:
+            if not api_key_is_valid(api_key, settings.API_KEY):
                 logger.warning(
                     "Rejected request to %s — invalid or missing API key",
                     request.url.path,

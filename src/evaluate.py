@@ -14,6 +14,7 @@ predicted probabilities are consumed directly by the API and the LLM advisor.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -33,7 +34,8 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
-
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 # ── Single-model evaluation ─────────────────────────────────────────────────
 
@@ -149,9 +151,14 @@ def find_optimal_threshold(
     retaining an existing one, so ``cost_fn`` defaults to the conservative
     low end of that range (5x ``cost_fp``).
 
+    Choose the threshold on data that is *not* used to report final
+    performance (in the training pipeline: out-of-fold predictions on the
+    training set), otherwise the reported precision/recall/cost are
+    optimistically biased.
+
     Parameters
     ----------
-    y_test : true labels
+    y_test : true labels (of the selection set; the name is historical)
     y_proba : predicted probabilities of the positive class
     cost_fn : relative cost of a false negative
     cost_fp : relative cost of a false positive
@@ -165,7 +172,7 @@ def find_optimal_threshold(
 
     for t in thresholds:
         y_pred = (y_proba >= t).astype(int)
-        tn, fp, fn, tp = confusion_matrix(y_test, y_pred).ravel()
+        _tn, fp, fn, _tp = confusion_matrix(y_test, y_pred).ravel()
         total_cost = cost_fn * fn + cost_fp * fp
 
         if best is None or total_cost < best["total_cost"]:
@@ -179,6 +186,352 @@ def find_optimal_threshold(
 
     assert best is not None
     return best
+
+
+def bootstrap_ci(
+    metric_fn: Callable[[np.ndarray, np.ndarray], float],
+    y_true: pd.Series | np.ndarray,
+    y_score: np.ndarray,
+    n_boot: int = 1000,
+    alpha: float = 0.05,
+    random_state: int = 42,
+) -> dict[str, float]:
+    """Percentile bootstrap confidence interval for ``metric_fn(y_true, y_score)``.
+
+    Rows are resampled with replacement ``n_boot`` times. Resamples that
+    contain a single class are skipped (ROC-AUC / PR-AUC are undefined
+    there), so ``n_boot_used`` can be slightly below ``n_boot`` on tiny sets.
+
+    Returns
+    -------
+    dict with keys: estimate (on the full sample), ci_low, ci_high,
+    ci_level, n_boot_used
+    """
+    y_arr = np.asarray(y_true)
+    s_arr = np.asarray(y_score)
+    if len(y_arr) != len(s_arr):
+        raise ValueError("y_true and y_score must have the same length")
+
+    rng = np.random.default_rng(random_state)
+    n = len(y_arr)
+    stats: list[float] = []
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        y_b = y_arr[idx]
+        if y_b.min() == y_b.max():
+            continue
+        stats.append(float(metric_fn(y_b, s_arr[idx])))
+
+    if not stats:
+        raise ValueError("every bootstrap resample contained a single class")
+
+    lo, hi = np.quantile(stats, [alpha / 2, 1 - alpha / 2])
+    return {
+        "estimate": float(metric_fn(y_arr, s_arr)),
+        "ci_low": float(lo),
+        "ci_high": float(hi),
+        "ci_level": 1 - alpha,
+        "n_boot_used": len(stats),
+    }
+
+
+def evaluate_at_threshold(
+    y_true: pd.Series | np.ndarray,
+    y_proba: np.ndarray,
+    threshold: float,
+    cost_fn: float = 5.0,
+    cost_fp: float = 1.0,
+    n_boot: int = 1000,
+    random_state: int = 42,
+) -> dict[str, Any]:
+    """Score probabilities at a *fixed*, previously chosen threshold.
+
+    Intended for the held-out test set: the threshold must have been
+    selected elsewhere (out-of-fold training predictions), so these numbers
+    are an unbiased estimate of deployed performance. Cost is reported both
+    as a total and per customer (``cost_per_customer``, comparable across
+    set sizes), each with a percentile bootstrap CI.
+
+    Returns
+    -------
+    dict with keys: threshold, n, accuracy, precision, recall, f1,
+    total_cost, cost_per_customer, tn, fp, fn, tp and ``ci`` (bootstrap
+    CIs for cost_per_customer, precision, recall, roc_auc, pr_auc and brier)
+    """
+    y_arr = np.asarray(y_true)
+    p_arr = np.asarray(y_proba)
+    y_pred = (p_arr >= threshold).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_arr, y_pred, labels=[0, 1]).ravel()
+    total_cost = cost_fn * fn + cost_fp * fp
+
+    def _cost_per_customer(y: np.ndarray, p: np.ndarray) -> float:
+        pred = p >= threshold
+        return float((cost_fn * np.sum(~pred & (y == 1)) + cost_fp * np.sum(pred & (y == 0))) / len(y))
+
+    def _precision(y: np.ndarray, p: np.ndarray) -> float:
+        return float(precision_score(y, (p >= threshold).astype(int), zero_division=0))
+
+    def _recall(y: np.ndarray, p: np.ndarray) -> float:
+        return float(recall_score(y, (p >= threshold).astype(int), zero_division=0))
+
+    boot = {"n_boot": n_boot, "random_state": random_state}
+    return {
+        "threshold": float(threshold),
+        "n": len(y_arr),
+        "accuracy": float(accuracy_score(y_arr, y_pred)),
+        "precision": float(precision_score(y_arr, y_pred, zero_division=0)),
+        "recall": float(recall_score(y_arr, y_pred, zero_division=0)),
+        "f1": float(f1_score(y_arr, y_pred, zero_division=0)),
+        "total_cost": float(total_cost),
+        "cost_per_customer": float(total_cost / len(y_arr)),
+        "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
+        "ci": {
+            "cost_per_customer": bootstrap_ci(_cost_per_customer, y_arr, p_arr, **boot),
+            "precision": bootstrap_ci(_precision, y_arr, p_arr, **boot),
+            "recall": bootstrap_ci(_recall, y_arr, p_arr, **boot),
+            "roc_auc": bootstrap_ci(roc_auc_score, y_arr, p_arr, **boot),
+            "pr_auc": bootstrap_ci(average_precision_score, y_arr, p_arr, **boot),
+            "brier": bootstrap_ci(brier_score_loss, y_arr, p_arr, **boot),
+        },
+    }
+
+
+# ── Calibration, naive baselines and gains ──────────────────────────────────
+
+def reliability_report(
+    y_true: pd.Series | np.ndarray,
+    y_proba: np.ndarray,
+    n_bins: int = 10,
+) -> dict[str, Any]:
+    """Reliability table, expected calibration error (ECE) and Brier score.
+
+    Bins are equal-width on [0, 1]. ``ece`` is the bin-size-weighted mean of
+    |observed churn rate - mean predicted probability|; ``mce`` is the
+    largest such gap over non-empty bins. ``calibration_in_the_large`` is
+    mean(predicted) - mean(observed): positive means over-prediction.
+
+    Returns
+    -------
+    dict with keys: n, n_bins, brier, ece, mce, mean_predicted,
+    observed_rate, calibration_in_the_large, bins (list of dicts with
+    bin_low, bin_high, n, mean_predicted, observed_rate)
+    """
+    y_arr = np.asarray(y_true, dtype=float)
+    p_arr = np.asarray(y_proba, dtype=float)
+    if len(y_arr) != len(p_arr):
+        raise ValueError("y_true and y_proba must have the same length")
+    if len(y_arr) == 0:
+        raise ValueError("empty input")
+
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    # Bins are [lo, hi); the last one also takes p == 1.0.
+    idx = np.clip(np.digitize(p_arr, edges[1:-1]), 0, n_bins - 1)
+
+    bins: list[dict[str, float]] = []
+    ece = 0.0
+    mce = 0.0
+    n = len(y_arr)
+    for b in range(n_bins):
+        mask = idx == b
+        count = int(mask.sum())
+        if count == 0:
+            continue
+        mean_p = float(p_arr[mask].mean())
+        obs = float(y_arr[mask].mean())
+        gap = abs(obs - mean_p)
+        ece += gap * count / n
+        mce = max(mce, gap)
+        bins.append({
+            "bin_low": float(edges[b]),
+            "bin_high": float(edges[b + 1]),
+            "n": count,
+            "mean_predicted": mean_p,
+            "observed_rate": obs,
+        })
+
+    return {
+        "n": n,
+        "n_bins": n_bins,
+        "brier": float(brier_score_loss(y_arr, p_arr)),
+        "ece": float(ece),
+        "mce": float(mce),
+        "mean_predicted": float(p_arr.mean()),
+        "observed_rate": float(y_arr.mean()),
+        "calibration_in_the_large": float(p_arr.mean() - y_arr.mean()),
+        "bins": bins,
+    }
+
+
+def expected_calibration_error(
+    y_true: pd.Series | np.ndarray,
+    y_proba: np.ndarray,
+    n_bins: int = 10,
+) -> float:
+    """Equal-width-bin ECE (see ``reliability_report``)."""
+    return reliability_report(y_true, y_proba, n_bins=n_bins)["ece"]
+
+
+def gains_table(
+    y_true: pd.Series | np.ndarray,
+    y_score: np.ndarray,
+    fractions: tuple[float, ...] = (0.1, 0.2, 0.3),
+) -> list[dict[str, float]]:
+    """Cumulative gains / lift when contacting the top-scored fraction.
+
+    Customers are ranked by descending score (stable, so ties keep input
+    order) and the top ``ceil(fraction * n)`` are "contacted". For each
+    fraction this reports how many churners are reached (``capture_rate``,
+    the share of all churners, i.e. recall), the churn rate among the
+    contacted (``precision``) and ``lift`` = precision / base churn rate
+    (1.0 = no better than contacting at random).
+    """
+    y_arr = np.asarray(y_true, dtype=float)
+    s_arr = np.asarray(y_score, dtype=float)
+    if len(y_arr) != len(s_arr):
+        raise ValueError("y_true and y_score must have the same length")
+    if len(y_arr) == 0:
+        raise ValueError("empty input")
+    n = len(y_arr)
+    total_pos = float(y_arr.sum())
+    base_rate = total_pos / n
+    order = np.argsort(-s_arr, kind="stable")
+    y_sorted = y_arr[order]
+
+    rows = []
+    for frac in fractions:
+        if not 0 < frac <= 1:
+            raise ValueError(f"fraction must be in (0, 1], got {frac}")
+        k = int(np.ceil(frac * n))
+        captured = float(y_sorted[:k].sum())
+        precision = captured / k
+        rows.append({
+            "fraction": float(frac),
+            "n_contacted": k,
+            "churners_captured": int(captured),
+            "precision": precision,
+            "capture_rate": captured / total_pos if total_pos else 0.0,
+            "lift": precision / base_rate if base_rate else 0.0,
+            "score_cutoff": float(s_arr[order[k - 1]]),
+        })
+    return rows
+
+
+# One-hot Contract columns of the processed features. Month-to-month is the
+# dropped reference level, so it is "both columns are 0".
+_RULE_CONTRACT_COLUMNS = ("Contract_one year", "Contract_two year")
+
+
+def month_to_month_short_tenure_rule(
+    X: pd.DataFrame,
+    tenure_months: float = 12,
+) -> np.ndarray:
+    """Business-rule baseline: flag month-to-month customers with tenure < 12.
+
+    ``X`` must hold the *unscaled* processed features (``tenure`` in months
+    and the one-hot ``Contract_*`` columns). Returns a 0/1 array.
+    """
+    missing = [c for c in (*_RULE_CONTRACT_COLUMNS, "tenure") if c not in X.columns]
+    if missing:
+        raise KeyError(f"rule baseline needs columns {missing}")
+    m2m = (X[list(_RULE_CONTRACT_COLUMNS)].to_numpy() == 0).all(axis=1)
+    short = X["tenure"].to_numpy(dtype=float) < tenure_months
+    return (m2m & short).astype(int)
+
+
+def _policy_cost_per_customer(
+    y: np.ndarray, contact: np.ndarray, cost_fn: float, cost_fp: float,
+) -> float:
+    c = np.asarray(contact).astype(bool)
+    return float((cost_fn * np.sum(~c & (y == 1)) + cost_fp * np.sum(c & (y == 0))) / len(y))
+
+
+def evaluate_policy(
+    y_true: pd.Series | np.ndarray,
+    contact: np.ndarray,
+    cost_fn: float = 5.0,
+    cost_fp: float = 1.0,
+    n_boot: int = 1000,
+    random_state: int = 42,
+) -> dict[str, Any]:
+    """Score a fixed 0/1 contact policy (who gets a retention offer).
+
+    Reports contact rate, precision, recall and the expected cost per
+    customer (``cost_fn`` per missed churner, ``cost_fp`` per unneeded
+    offer), the cost with a percentile bootstrap CI.
+    """
+    y_arr = np.asarray(y_true).astype(int)
+    c_arr = np.asarray(contact).astype(int)
+    if len(y_arr) != len(c_arr):
+        raise ValueError("y_true and contact must have the same length")
+    tp = int(np.sum((c_arr == 1) & (y_arr == 1)))
+    fp = int(np.sum((c_arr == 1) & (y_arr == 0)))
+    fn = int(np.sum((c_arr == 0) & (y_arr == 1)))
+    n_contacted = int(c_arr.sum())
+
+    def _cost(y: np.ndarray, c: np.ndarray) -> float:
+        return _policy_cost_per_customer(y, c, cost_fn, cost_fp)
+
+    return {
+        "n": len(y_arr),
+        "contact_rate": n_contacted / len(y_arr),
+        "precision": tp / n_contacted if n_contacted else 0.0,
+        "recall": tp / (tp + fn) if (tp + fn) else 0.0,
+        "tp": tp, "fp": fp, "fn": fn,
+        "cost_per_customer": _cost(y_arr, c_arr),
+        "ci": {
+            "cost_per_customer": bootstrap_ci(
+                _cost, y_arr, c_arr, n_boot=n_boot, random_state=random_state,
+            ),
+        },
+    }
+
+
+def naive_baselines(
+    y_true: pd.Series | np.ndarray,
+    model_contact: np.ndarray,
+    rule_contact: np.ndarray | None = None,
+    cost_fn: float = 5.0,
+    cost_fp: float = 1.0,
+    n_boot: int = 1000,
+    random_state: int = 42,
+) -> dict[str, Any]:
+    """Compare the model's contact policy with naive policies on one set.
+
+    Policies: ``contact_all`` (offer everyone), ``contact_none`` (offer
+    nobody) and, when ``rule_contact`` is given, ``m2m_tenure_lt_12``
+    (month-to-month contract and tenure < 12 months). Every baseline also
+    gets ``cost_saving_vs_baseline`` = baseline cost - model cost per
+    customer with a *paired* bootstrap CI (the same resampled customers for
+    both policies): a CI entirely above 0 means the model is cheaper.
+    """
+    y_arr = np.asarray(y_true).astype(int)
+    m_arr = np.asarray(model_contact).astype(int)
+    policies: dict[str, np.ndarray] = {
+        "contact_all": np.ones_like(y_arr),
+        "contact_none": np.zeros_like(y_arr),
+    }
+    if rule_contact is not None:
+        policies["m2m_tenure_lt_12"] = np.asarray(rule_contact).astype(int)
+
+    boot = {"n_boot": n_boot, "random_state": random_state}
+
+    def _saving(y: np.ndarray, pair: np.ndarray) -> float:
+        # pair[:, 0] = model policy, pair[:, 1] = baseline policy
+        return (_policy_cost_per_customer(y, pair[:, 1], cost_fn, cost_fp)
+                - _policy_cost_per_customer(y, pair[:, 0], cost_fn, cost_fp))
+
+    out: dict[str, Any] = {
+        "cost_false_negative": cost_fn,
+        "cost_false_positive": cost_fp,
+        "model": evaluate_policy(y_arr, m_arr, cost_fn, cost_fp, **boot),
+    }
+    for name, contact in policies.items():
+        res = evaluate_policy(y_arr, contact, cost_fn, cost_fp, **boot)
+        res["cost_saving_vs_baseline"] = bootstrap_ci(
+            _saving, y_arr, np.column_stack([m_arr, contact]), **boot,
+        )
+        out[name] = res
+    return out
 
 
 # ── Bias-variance / regularization diagnostics ──────────────────────────────
@@ -231,7 +584,7 @@ def l1_feature_selection_report(
     L1 regularization drives uninformative coefficients to exactly zero,
     giving a quick read on which of the 35 engineered features are
     redundant. This is a diagnostic only — it does not change the deployed
-    Logistic Regression, which uses L2 (see ``MODEL_CONFIGS`` in
+    Logistic Regression, which is L2 by default (see ``MODEL_CONFIGS`` in
     ``src/train.py``).
 
     Returns
@@ -239,12 +592,17 @@ def l1_feature_selection_report(
     dict with keys: C, n_features_total, n_features_selected,
     selected_features, zeroed_features
     """
-    model = LogisticRegression(
-        penalty="l1", solver="liblinear", C=C, max_iter=1000, random_state=random_state,
-    )
-    model.fit(X_train, y_train)
+    # Standardize first (inside a pipeline) so the L1 penalty treats every
+    # feature on the same scale; X_train is the unscaled feature frame.
+    pipe = Pipeline([
+        ("scaler", StandardScaler()),
+        ("clf", LogisticRegression(
+            l1_ratio=1.0, solver="liblinear", C=C, max_iter=1000, random_state=random_state,
+        )),
+    ])
+    pipe.fit(X_train, y_train)
 
-    coefs = model.coef_[0]
+    coefs = pipe["clf"].coef_[0]
     zeroed = [col for col, coef in zip(X_train.columns, coefs) if coef == 0.0]
     selected = [col for col in X_train.columns if col not in zeroed]
 
@@ -310,7 +668,7 @@ def print_evaluation_report(
     print(f"  ROC-AUC:    {metrics['ROC-AUC']:.4f}")
     print(f"  PR-AUC:     {metrics['PR-AUC']:.4f}")
     print(f"  Brier:      {metrics['Brier']:.4f}  (lower = better calibrated)")
-    print(f"\n  Confusion Matrix:")
+    print("\n  Confusion Matrix:")
     print(f"  TN={cm[0][0]:>5}  FP={cm[0][1]:>5}")
     print(f"  FN={cm[1][0]:>5}  TP={cm[1][1]:>5}")
     print(f"{'=' * 60}\n")

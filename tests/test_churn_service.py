@@ -11,21 +11,25 @@ Covers:
     - Model metadata loading
 """
 
+from typing import ClassVar
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from config import settings
 from app.churn_service import (
     FEATURE_COLUMNS,
-    _encode_customer,
-    _detect_risk_factors,
     _build_customer_summary,
+    _detect_risk_factors,
+    _encode_customer,
     _format_shap_factor,
-    predict_churn,
+    get_decision_threshold,
     get_model_metadata,
+    get_model_version,
+    model_what_if,
+    predict_churn,
+    risk_level_for,
 )
-
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  ENCODING TESTS
@@ -102,7 +106,7 @@ class TestEncodeCustomer:
         assert echeck["PaymentMethod_credit card (automatic)"].iloc[0] == 0
 
     def test_avg_monthly_charges_calculation(self):
-        """AvgMonthlyCharges = TotalCharges / max(tenure, 1)."""
+        """AvgMonthlyCharges = TotalCharges / tenure (tenure 0 treated as 1)."""
         result = _encode_customer({
             "tenure": 10,
             "TotalCharges": 500.0,
@@ -119,36 +123,40 @@ class TestEncodeCustomer:
 
     def test_tenure_group_buckets(self):
         """Tenure group one-hot encoding for different tenure values."""
-        # 0-12 months: all groups = 0
+        # (0, 12] months (and 0): all groups = 0
         short = _encode_customer({"tenure": 6})
         assert short["TenureGroup_1-2yr"].iloc[0] == 0
         assert short["TenureGroup_2-4yr"].iloc[0] == 0
         assert short["TenureGroup_4-6yr"].iloc[0] == 0
 
-        # 12-24 months: 1-2yr = 1
+        # (12, 24] months: 1-2yr = 1
         mid1 = _encode_customer({"tenure": 18})
         assert mid1["TenureGroup_1-2yr"].iloc[0] == 1
         assert mid1["TenureGroup_2-4yr"].iloc[0] == 0
 
-        # 24-48 months: 2-4yr = 1
+        # (24, 48] months: 2-4yr = 1
         mid2 = _encode_customer({"tenure": 36})
         assert mid2["TenureGroup_2-4yr"].iloc[0] == 1
         assert mid2["TenureGroup_4-6yr"].iloc[0] == 0
 
-        # 48+ months: 4-6yr = 1
+        # > 48 months: 4-6yr = 1
         long = _encode_customer({"tenure": 60})
         assert long["TenureGroup_4-6yr"].iloc[0] == 1
 
     def test_total_services_count(self, high_risk_customer):
-        """TotalServices should count active yes-services."""
-        # high_risk_customer has PhoneService=Yes only (no other _yes columns)
+        """TotalServices counts the 7 add-on '_yes' services, not PhoneService.
+
+        This is the training definition (the processed CSV); counting
+        PhoneService was a train/serve skew bug.
+        """
+        # high_risk_customer has PhoneService=Yes but no add-on services
         result = _encode_customer(high_risk_customer)
-        assert result["TotalServices"].iloc[0] == 1  # Only PhoneService
+        assert result["TotalServices"].iloc[0] == 0
 
     def test_total_services_many(self, low_risk_customer):
-        """Low-risk customer with many services should have a higher count."""
+        """Low-risk customer has all 7 add-on services (MultipleLines + 6 internet)."""
         result = _encode_customer(low_risk_customer)
-        assert result["TotalServices"].iloc[0] >= 5
+        assert result["TotalServices"].iloc[0] == 7
 
     def test_no_internet_sets_service_columns(self):
         """When InternetService='No', all internet-dependent services → 'no internet service'."""
@@ -184,11 +192,18 @@ class TestPredictChurn:
         expected_keys = {
             "churn_probability",
             "risk_level",
+            "retention_flag",
+            "decision_threshold",
             "risk_factors",
             "risk_source",
+            "model_what_if",
             "customer_summary",
+            "model_version",
         }
         assert set(result.keys()) == expected_keys
+
+    def test_model_version_matches_bundle(self, high_risk_customer):
+        assert predict_churn(high_risk_customer)["model_version"] == get_model_version()
 
     def test_probability_in_valid_range(self, high_risk_customer):
         """Churn probability must be between 0 and 1."""
@@ -257,34 +272,78 @@ class TestPredictChurn:
 
 
 class TestRiskLevels:
-    """Verify that churn probabilities map to the correct risk levels.
+    """risk_level is a relative band (OOF score quantiles); retention_flag is
+    the decision at the threshold. The two are returned separately."""
 
-    Boundaries are relative to settings.CHURN_THRESHOLD (mirroring
-    app/churn_service.py: predict_churn), so this stays correct regardless
-    of where CHURN_THRESHOLD is tuned.
-    """
+    BANDS: ClassVar[dict] = {
+        "labels": ["Low", "Medium", "High", "Very High"],
+        "cutoffs": [0.12, 0.35, 0.60],
+    }
+
+    @pytest.mark.parametrize("proba,expected_level", [
+        (0.05, "Low"),
+        (0.12, "Medium"),      # a score equal to a cutoff goes to the upper band
+        (0.30, "Medium"),
+        (0.35, "High"),
+        (0.59, "High"),
+        (0.60, "Very High"),
+        (0.99, "Very High"),
+    ])
+    def test_bands_come_from_metadata_cutoffs(self, proba, expected_level):
+        assert risk_level_for(proba, 0.5, self.BANDS) == expected_level
+
+    def test_band_does_not_depend_on_threshold(self):
+        assert risk_level_for(0.30, 0.1, self.BANDS) == risk_level_for(0.30, 0.9, self.BANDS)
 
     @pytest.mark.parametrize("proba_factor,expected_level", [
-        (0.25, "Low"),        # < threshold * 0.5
-        (0.75, "Medium"),     # < threshold
-        (1.25, "High"),       # < threshold * 1.5
-        (1.75, "Very High"),  # >= threshold * 1.5
+        (0.25, "Low"),
+        (0.75, "Medium"),
+        (1.25, "High"),
+        (1.75, "Very High"),
     ])
-    def test_risk_level_boundaries(self, proba_factor, expected_level):
-        """Each probability (relative to CHURN_THRESHOLD) maps to the correct risk level."""
-        threshold = settings.CHURN_THRESHOLD
-        proba = threshold * proba_factor
+    def test_legacy_fallback_without_risk_bands(self, proba_factor, expected_level):
+        threshold = 0.2
+        assert risk_level_for(threshold * proba_factor, threshold, None) == expected_level
 
-        if proba < threshold * 0.5:
-            risk = "Low"
-        elif proba < threshold:
-            risk = "Medium"
-        elif proba < threshold * 1.5:
-            risk = "High"
-        else:
-            risk = "Very High"
+    def test_retention_flag_matches_threshold(self, high_risk_customer, low_risk_customer):
+        for customer in (high_risk_customer, low_risk_customer):
+            result = predict_churn(customer)
+            threshold = get_decision_threshold()
+            assert result["decision_threshold"] == pytest.approx(threshold, abs=1e-4)
+            assert result["retention_flag"] == (result["churn_probability"] >= threshold - 1e-4)
+        assert predict_churn(high_risk_customer)["retention_flag"] is True
 
-        assert risk == expected_level
+    def test_predict_uses_metadata_bands(self, high_risk_customer, monkeypatch):
+        import app.churn_service as svc
+
+        everything_low = {"labels": ["Low", "Medium", "High", "Very High"],
+                          "cutoffs": [0.999, 0.9995, 0.9999]}
+        monkeypatch.setattr(svc, "get_risk_bands", lambda: everything_low)
+        result = predict_churn(high_risk_customer)
+        assert result["risk_level"] == "Low"
+        # The band is descriptive only: the action flag still follows the threshold.
+        assert result["retention_flag"] is True
+
+
+class TestModelWhatIf:
+    """model_what_if re-scores with one field changed; labelled not causal."""
+
+    def test_scenarios_cover_other_contracts(self, high_risk_customer):
+        scenarios = model_what_if(high_risk_customer)
+        assert {s["to_value"] for s in scenarios} == {"One year", "Two year"}
+        assert all(s["from_value"] == "Month-to-month" for s in scenarios)
+        assert all(s["label"] == "model what-if (not causal)" for s in scenarios)
+
+    def test_delta_matches_rescore(self, high_risk_customer):
+        base = predict_churn(high_risk_customer)["churn_probability"]
+        for s in model_what_if(high_risk_customer):
+            rescored = predict_churn({**high_risk_customer, s["field"]: s["to_value"]})
+            assert s["churn_probability"] == pytest.approx(rescored["churn_probability"], abs=1e-4)
+            assert s["delta_pp"] == pytest.approx((rescored["churn_probability"] - base) * 100, abs=0.06)
+
+    def test_included_in_prediction(self, low_risk_customer):
+        result = predict_churn(low_risk_customer)
+        assert {s["to_value"] for s in result["model_what_if"]} == {"Month-to-month", "One year"}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -406,10 +465,18 @@ class TestFormatShapFactor:
         result = _format_shap_factor("tenure", -0.15, 60.0)
         assert "decreases" in result
 
-    def test_percentage_is_included(self):
-        """The risk percentage should be in the output."""
+    def test_percentage_points_are_included(self):
+        """SHAP values are probability units, shown as percentage points."""
         result = _format_shap_factor("tenure", 0.123, 12.0)
-        assert "12.3%" in result
+        assert "12.3 percentage points" in result
+        assert "%" not in result
+
+    def test_worded_as_model_attribution(self):
+        """Factors describe the model's score, not a causal effect on churn."""
+        result = _format_shap_factor("tenure", 0.123, 12.0)
+        assert "model's churn score" in result
+        assert "vs. the average customer" in result
+        assert "churn probability by" not in result
 
     def test_uses_human_label(self):
         """Should use the human-readable label, not the technical column name."""
@@ -476,3 +543,12 @@ class TestModelMetadata:
         """Stored ROC-AUC should be between 0.5 and 1.0 (better than random)."""
         meta = get_model_metadata()
         assert 0.5 < meta["test_roc_auc"] <= 1.0
+
+    def test_contains_lineage(self):
+        """The bundle's lineage is part of the served metadata."""
+        meta = get_model_metadata()
+        for key in ("model_version", "training_date", "git_sha", "data_sha256",
+                    "library_versions", "feature_names"):
+            assert key in meta, key
+        assert meta["model_version"] == get_model_version()
+        assert meta["feature_names"] == FEATURE_COLUMNS

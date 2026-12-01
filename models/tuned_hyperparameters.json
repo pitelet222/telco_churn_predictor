@@ -3,52 +3,244 @@
         "model": "Logistic Regression",
         "n_trials": 30,
         "cv_folds": 5,
+        "search_cv": "StratifiedKFold(5, random_state=42)",
+        "search_cv_pr_auc": 0.6635248333871893,
+        "baseline_params": {
+            "solver": "liblinear",
+            "C": 1.0,
+            "l1_ratio": 0.0,
+            "max_iter": 1000,
+            "random_state": 42
+        },
+        "tuned_overrides": {
+            "C": 2.0627475690054893,
+            "l1_ratio": 1.0
+        },
         "best_params": {
             "solver": "liblinear",
+            "C": 2.0627475690054893,
+            "l1_ratio": 1.0,
             "max_iter": 1000,
-            "random_state": 42,
-            "C": 1.0913531461286456,
-            "penalty": "l2"
+            "random_state": 42
         },
-        "best_cv_pr_auc": 0.6636908195507383,
-        "baseline_cv_pr_auc": 0.6634710447383378,
-        "improvement": 0.00021977481240043062,
-        "elapsed_seconds": 8.0
+        "selection": {
+            "baseline": {
+                "mean": 0.6609497853418744,
+                "sd": 0.016436108320008014,
+                "se": 0.004243784919990147,
+                "n_folds": 15
+            },
+            "candidate": {
+                "mean": 0.6611182194141324,
+                "sd": 0.016244267277375667,
+                "se": 0.004194251775774537,
+                "n_folds": 15
+            },
+            "gain_mean": 0.00016843407225773562,
+            "gain_sd": 0.0006765675880946762,
+            "gain_se": 0.00017468900008496001,
+            "gain_in_se": 0.9641939227760059,
+            "min_se": 1.0,
+            "adopt": false,
+            "metric": "pr_auc",
+            "cv": "RepeatedStratifiedKFold(5 folds x 3 repeats, random_state=43) on the training set",
+            "baseline_all_metrics": {
+                "roc_auc": {
+                    "mean": 0.8451364095627841,
+                    "sd": 0.011030929833693344
+                },
+                "pr_auc": {
+                    "mean": 0.6609497853418744,
+                    "sd": 0.016436108320008014
+                },
+                "brier": {
+                    "mean": 0.13533587490873444,
+                    "sd": 0.0038063047872679058
+                }
+            },
+            "candidate_all_metrics": {
+                "roc_auc": {
+                    "mean": 0.8450727516140213,
+                    "sd": 0.010996588016817889
+                },
+                "pr_auc": {
+                    "mean": 0.6611182194141324,
+                    "sd": 0.016244267277375667
+                },
+                "brier": {
+                    "mean": 0.1353541683840774,
+                    "sd": 0.0037950554235413572
+                }
+            },
+            "rationale": "kept defaults: PR-AUC defaults 0.6609 +/- 0.0164 vs tuned 0.6611 +/- 0.0162 (mean +/- SD over 15 folds); paired gain +0.0002 (SE 0.0002), rule: adopt only if gain > 1 SE"
+        },
+        "adopt": false,
+        "elapsed_seconds": 41.6
     },
     "Gradient Boosting": {
         "model": "Gradient Boosting",
         "n_trials": 30,
         "cv_folds": 5,
-        "best_params": {
-            "n_iter_no_change": 10,
+        "search_cv": "StratifiedKFold(5, random_state=42)",
+        "search_cv_pr_auc": 0.6684129475794615,
+        "baseline_params": {
+            "n_estimators": 100,
+            "max_depth": 5,
+            "learning_rate": 0.1,
             "random_state": 42,
+            "n_iter_no_change": 10
+        },
+        "tuned_overrides": {
             "n_estimators": 50,
             "max_depth": 4,
             "learning_rate": 0.08878074980708205,
             "subsample": 0.8655738040141766,
             "min_samples_leaf": 28
         },
-        "best_cv_pr_auc": 0.6684129475794615,
-        "baseline_cv_pr_auc": 0.6575810869593361,
-        "improvement": 0.010831860620125311,
-        "elapsed_seconds": 55.1
+        "best_params": {
+            "n_estimators": 50,
+            "max_depth": 4,
+            "learning_rate": 0.08878074980708205,
+            "random_state": 42,
+            "n_iter_no_change": 10,
+            "subsample": 0.8655738040141766,
+            "min_samples_leaf": 28
+        },
+        "selection": {
+            "baseline": {
+                "mean": 0.6511183974581584,
+                "sd": 0.027880149696582993,
+                "se": 0.00719862369764238,
+                "n_folds": 15
+            },
+            "candidate": {
+                "mean": 0.6630176607999015,
+                "sd": 0.017727195944266923,
+                "se": 0.0045771423111400965,
+                "n_folds": 15
+            },
+            "gain_mean": 0.011899263341743198,
+            "gain_sd": 0.014626032132992394,
+            "gain_se": 0.003776425258144939,
+            "gain_in_se": 3.150933098988002,
+            "min_se": 1.0,
+            "adopt": true,
+            "metric": "pr_auc",
+            "cv": "RepeatedStratifiedKFold(5 folds x 3 repeats, random_state=43) on the training set",
+            "baseline_all_metrics": {
+                "roc_auc": {
+                    "mean": 0.8411892930783492,
+                    "sd": 0.013996120293320743
+                },
+                "pr_auc": {
+                    "mean": 0.6511183974581584,
+                    "sd": 0.027880149696582993
+                },
+                "brier": {
+                    "mean": 0.1373814416542842,
+                    "sd": 0.005427727647386678
+                }
+            },
+            "candidate_all_metrics": {
+                "roc_auc": {
+                    "mean": 0.8461078854579017,
+                    "sd": 0.012007976941076918
+                },
+                "pr_auc": {
+                    "mean": 0.6630176607999015,
+                    "sd": 0.017727195944266923
+                },
+                "brier": {
+                    "mean": 0.13510475101059044,
+                    "sd": 0.004343103165532505
+                }
+            },
+            "rationale": "adopted: PR-AUC defaults 0.6511 +/- 0.0279 vs tuned 0.6630 +/- 0.0177 (mean +/- SD over 15 folds); paired gain +0.0119 (SE 0.0038), rule: adopt only if gain > 1 SE"
+        },
+        "adopt": true,
+        "elapsed_seconds": 104.5
     },
     "CatBoost": {
         "model": "CatBoost",
         "n_trials": 30,
         "cv_folds": 5,
-        "best_params": {
-            "verbose": false,
-            "allow_writing_files": false,
+        "search_cv": "StratifiedKFold(5, random_state=42)",
+        "search_cv_pr_auc": 0.6706750391043657,
+        "baseline_params": {
+            "iterations": 100,
+            "depth": 5,
+            "learning_rate": 0.1,
             "random_state": 42,
+            "verbose": false,
+            "allow_writing_files": false
+        },
+        "tuned_overrides": {
             "iterations": 220,
             "depth": 3,
             "learning_rate": 0.03662151611122799,
             "l2_leaf_reg": 8.088304938572625
         },
-        "best_cv_pr_auc": 0.6706750391043657,
-        "baseline_cv_pr_auc": 0.665114309787662,
-        "improvement": 0.005560729316703705,
-        "elapsed_seconds": 71.4
+        "best_params": {
+            "iterations": 220,
+            "depth": 3,
+            "learning_rate": 0.03662151611122799,
+            "random_state": 42,
+            "verbose": false,
+            "allow_writing_files": false,
+            "l2_leaf_reg": 8.088304938572625
+        },
+        "selection": {
+            "baseline": {
+                "mean": 0.6660425276391919,
+                "sd": 0.01874058485174833,
+                "se": 0.004838798201933885,
+                "n_folds": 15
+            },
+            "candidate": {
+                "mean": 0.6688072225076985,
+                "sd": 0.01996614880190149,
+                "se": 0.005155237453177575,
+                "n_folds": 15
+            },
+            "gain_mean": 0.002764694868506797,
+            "gain_sd": 0.005177212364732043,
+            "gain_se": 0.001336750484559088,
+            "gain_in_se": 2.0682205845010038,
+            "min_se": 1.0,
+            "adopt": true,
+            "metric": "pr_auc",
+            "cv": "RepeatedStratifiedKFold(5 folds x 3 repeats, random_state=43) on the training set",
+            "baseline_all_metrics": {
+                "roc_auc": {
+                    "mean": 0.8461342198570463,
+                    "sd": 0.011144776675660486
+                },
+                "pr_auc": {
+                    "mean": 0.6660425276391919,
+                    "sd": 0.01874058485174833
+                },
+                "brier": {
+                    "mean": 0.13475780104519333,
+                    "sd": 0.004300528223507554
+                }
+            },
+            "candidate_all_metrics": {
+                "roc_auc": {
+                    "mean": 0.8486865794749041,
+                    "sd": 0.011874202282823928
+                },
+                "pr_auc": {
+                    "mean": 0.6688072225076985,
+                    "sd": 0.01996614880190149
+                },
+                "brier": {
+                    "mean": 0.13370172943138905,
+                    "sd": 0.00408790936714815
+                }
+            },
+            "rationale": "adopted: PR-AUC defaults 0.6660 +/- 0.0187 vs tuned 0.6688 +/- 0.0200 (mean +/- SD over 15 folds); paired gain +0.0028 (SE 0.0013), rule: adopt only if gain > 1 SE"
+        },
+        "adopt": true,
+        "elapsed_seconds": 139.3
     }
 }

@@ -12,8 +12,6 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 os.chdir(ROOT)
 sys.path.insert(0, ROOT)
 
-import joblib
-import numpy as np
 import pandas as pd
 
 # ── 1. Load raw data (human-readable labels) ────────────────────────────────
@@ -44,23 +42,16 @@ raw["TotalServices"] = raw[service_cols].apply(
 )
 
 # ── 3. Add model predictions ────────────────────────────────────────────────
-# Load the processed (encoded) data and models to generate predictions
+# Score the processed (encoded) data with the served model bundle: the same
+# soft-voting average and post-averaging calibrator as the API.
+from src.data_preprocessing import FEATURE_COLUMNS
+from src.model_bundle import BUNDLE_FILENAME, ensemble_proba, load_bundle
+
 processed = pd.read_csv("data/processed/telco_churn_cleaned.csv")
 X = processed.drop("Churn", axis=1)
-scaler = joblib.load("models/scaler.pkl")
-X_scaled = pd.DataFrame(scaler.transform(X), columns=X.columns)
-
-# Load ensemble component models
-lr = joblib.load("models/logistic_regression.pkl")
-gb = joblib.load("models/gradient_boosting.pkl")
-cb = joblib.load("models/catboost_model.pkl")
-
-# Soft-voting probability
-proba = np.mean([
-    lr.predict_proba(X_scaled)[:, 1],
-    gb.predict_proba(X_scaled)[:, 1],
-    cb.predict_proba(X_scaled)[:, 1],
-], axis=0)
+bundle = load_bundle(os.path.join("models", BUNDLE_FILENAME), expected_features=FEATURE_COLUMNS)
+proba = ensemble_proba(bundle, X)
+raw["Model_Version"] = bundle["model_version"]
 
 raw["Churn_Probability"] = proba
 raw["Predicted_Risk"] = pd.cut(

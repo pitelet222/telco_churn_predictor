@@ -11,13 +11,11 @@ Covers:
 """
 
 import logging
-from pathlib import Path
 
 import pytest
 
 from config import settings
 from log_config import get_logger
-
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  get_logger TESTS

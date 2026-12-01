@@ -4,12 +4,11 @@ AI-powered retention assistant that predicts churn in real time
 and recommends personalised retention strategies via GPT.
 """
 
+import sys as _sys
 from typing import cast
 
 import streamlit as st
 from openai.types.chat import ChatCompletionMessageParam
-import sys as _sys
-import importlib as _il
 
 # Streamlit runs this file as __main__, which makes Python think
 # "app" == this file instead of the app/ package.  Fix by removing
@@ -18,9 +17,9 @@ import importlib as _il
 _this_dir = __import__("pathlib").Path(__file__).resolve().parent
 _sys.path = [p for p in _sys.path if __import__("pathlib").Path(p).resolve() != _this_dir]
 
+from app.churn_service import get_model_metadata, predict_churn
+from app.llm_client import chat_general, get_retention_advice
 from config import settings
-from app.churn_service import predict_churn, CUSTOMER_FIELDS, get_model_metadata
-from app.llm_client import get_retention_advice, chat_general
 
 # ── Page config ─────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -120,7 +119,7 @@ with st.sidebar:
             - **Test ROC-AUC**: {meta['test_roc_auc']:.4f}
             - **Trained**: {meta['training_date']}
             """)
-        except Exception:
+        except Exception:  # noqa: BLE001 - UI boundary: show a message instead of crashing
             st.info("Model metadata not available.")
 
 # ── Main area ───────────────────────────────────────────────────────────────
@@ -141,8 +140,15 @@ if result:
     with col_a:
         st.metric("Churn Probability", f"{prob*100:.1f}%")
     with col_b:
-        st.markdown(f'Risk Level: <span class="{risk_class}">{risk}</span>',
+        st.markdown(f'Risk Band: <span class="{risk_class}">{risk}</span>',
                     unsafe_allow_html=True)
+        if "retention_flag" in result:
+            flag = "Yes" if result["retention_flag"] else "No"
+            st.markdown(
+                f"**Retention action:** {flag} "
+                f"(score ≥ {result['decision_threshold'] * 100:.1f}% threshold)"
+            )
+        st.caption("Band = rank among training scores; action = cost-optimal cutoff.")
     with col_c:
         if result["risk_factors"]:
             source = result.get("risk_source", "unknown")
@@ -150,6 +156,14 @@ if result:
             st.markdown(f"**⚠️ Risk Factors** · _{source_label}_")
             for f in result["risk_factors"]:
                 st.markdown(f"- {f}")
+        if result.get("model_what_if"):
+            st.markdown("**Model what-if (not causal)**")
+            for s in result["model_what_if"]:
+                st.markdown(
+                    f"- {s['field']} → {s['to_value']}: model score "
+                    f"{s['churn_probability'] * 100:.1f}% ({s['delta_pp']:+.1f} pp)"
+                )
+            st.caption("Re-score with one field changed; not the effect of an offer (needs an A/B test).")
 
     st.divider()
 
@@ -161,7 +175,7 @@ if result:
                 st.session_state.messages.append(
                     {"role": "assistant", "content": advice}
                 )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - UI boundary: surface the error in chat
                 st.session_state.messages.append(
                     {"role": "assistant",
                      "content": f"⚠️ Could not reach LLM: {e}\n\n"
@@ -180,22 +194,21 @@ if result:
         with st.chat_message("user"):
             st.markdown(prompt)
 
-        with st.chat_message("assistant"):
-            with st.spinner("Thinking..."):
-                try:
-                    history = cast(
-                        list[ChatCompletionMessageParam],
-                        [
-                            {"role": m["role"], "content": m["content"]}
-                            for m in st.session_state.messages[:-1]
-                        ]
-                    )
-                    reply = get_retention_advice(
-                        result, user_message=prompt, conversation_history=history
-                    )
-                except Exception as e:
-                    reply = f"⚠️ LLM error: {e}"
-                st.markdown(reply)
+        with st.chat_message("assistant"), st.spinner("Thinking..."):
+            try:
+                history = cast(
+                    list[ChatCompletionMessageParam],
+                    [
+                        {"role": m["role"], "content": m["content"]}
+                        for m in st.session_state.messages[:-1]
+                    ]
+                )
+                reply = get_retention_advice(
+                    result, user_message=prompt, conversation_history=history
+                )
+            except Exception as e:  # noqa: BLE001 - UI boundary: surface the error in chat
+                reply = f"⚠️ LLM error: {e}"
+            st.markdown(reply)
         st.session_state.messages.append({"role": "assistant", "content": reply})
 
 else:
@@ -217,18 +230,17 @@ else:
         with st.chat_message("user"):
             st.markdown(prompt)
 
-        with st.chat_message("assistant"):
-            with st.spinner("Thinking..."):
-                try:
-                    history = cast(
-                        list[ChatCompletionMessageParam],
-                        [
-                            {"role": m["role"], "content": m["content"]}
-                            for m in st.session_state.messages[:-1]
-                        ]
-                    )
-                    reply = chat_general(prompt, conversation_history=history)
-                except Exception as e:
-                    reply = f"⚠️ LLM error: {e}"
-                st.markdown(reply)
+        with st.chat_message("assistant"), st.spinner("Thinking..."):
+            try:
+                history = cast(
+                    list[ChatCompletionMessageParam],
+                    [
+                        {"role": m["role"], "content": m["content"]}
+                        for m in st.session_state.messages[:-1]
+                    ]
+                )
+                reply = chat_general(prompt, conversation_history=history)
+            except Exception as e:  # noqa: BLE001 - UI boundary: surface the error in chat
+                reply = f"⚠️ LLM error: {e}"
+            st.markdown(reply)
         st.session_state.messages.append({"role": "assistant", "content": reply})

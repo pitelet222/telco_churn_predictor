@@ -1,20 +1,30 @@
 """
 Churn Prediction Service
-Loads the trained ensemble model + scaler and exposes a predict function
-that returns churn probability and risk level for a single customer.
+Loads the versioned model bundle (models/model_bundle.joblib, written by
+src/train.py) and exposes a predict function that returns churn probability,
+a relative risk band, the binary retention flag and the model_version for a
+single customer.
 """
 
-import os
-import json
-import joblib
-import numpy as np
-import pandas as pd
-import shap
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pandas as pd
+
+from app.explainer import EnsembleExplainer, Explanation
 from config import settings
 from log_config import get_logger
+from src.data_preprocessing import FEATURE_COLUMNS, transform_record
+from src.model_bundle import (
+    BUNDLE_FILENAME,
+    ensemble_proba,
+    load_bundle,
+    normalized_weights,
+)
+from src.risk_bands import assign_risk_level, legacy_risk_level
 
 logger = get_logger(__name__)
 
@@ -22,24 +32,33 @@ logger = get_logger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
 MODELS_DIR = settings.MODELS_DIR
 
-# ── Feature schema (must match training order) ──────────────────────────────
-FEATURE_COLUMNS = [
-    "gender", "SeniorCitizen", "Partner", "Dependents", "tenure",
-    "PhoneService", "PaperlessBilling", "MonthlyCharges", "TotalCharges",
-    "MultipleLines_no phone service", "MultipleLines_yes",
-    "OnlineSecurity_no internet service", "OnlineSecurity_yes",
-    "OnlineBackup_no internet service", "OnlineBackup_yes",
-    "DeviceProtection_no internet service", "DeviceProtection_yes",
-    "TechSupport_no internet service", "TechSupport_yes",
-    "StreamingTV_no internet service", "StreamingTV_yes",
-    "StreamingMovies_no internet service", "StreamingMovies_yes",
-    "InternetService_fiber optic", "InternetService_no",
-    "Contract_one year", "Contract_two year",
-    "PaymentMethod_credit card (automatic)",
-    "PaymentMethod_electronic check", "PaymentMethod_mailed check",
-    "AvgMonthlyCharges", "TenureGroup_1-2yr", "TenureGroup_2-4yr",
-    "TenureGroup_4-6yr", "TotalServices",
-]
+# ── Feature schema ──────────────────────────────────────────────────────────
+# FEATURE_COLUMNS is defined once in src.data_preprocessing (shared with the
+# training pipeline) and re-exported here.
+
+# Values used for any field a caller omits (the API schema requires all of
+# them; the Streamlit chatbot may send partial profiles).
+DEFAULT_CUSTOMER: dict[str, Any] = {
+    "gender": "Male",
+    "SeniorCitizen": "No",
+    "Partner": "No",
+    "Dependents": "No",
+    "tenure": 0,
+    "PhoneService": "Yes",
+    "MultipleLines": "No",
+    "InternetService": "DSL",
+    "OnlineSecurity": "No",
+    "OnlineBackup": "No",
+    "DeviceProtection": "No",
+    "TechSupport": "No",
+    "StreamingTV": "No",
+    "StreamingMovies": "No",
+    "Contract": "Month-to-month",
+    "PaymentMethod": "Electronic check",
+    "PaperlessBilling": "No",
+    "MonthlyCharges": 0.0,
+    "TotalCharges": 0.0,
+}
 
 # ── Human-readable input fields (what the chatbot collects) ─────────────────
 CUSTOMER_FIELDS = {
@@ -66,128 +85,217 @@ CUSTOMER_FIELDS = {
 
 
 # ── Singleton model loader ──────────────────────────────────────────────────
-_models = None
-_scaler = None
-_metadata = None
+_bundle: dict[str, Any] | None = None
 _explainer = None
 
 
-def _load_artifacts():
-    """Load individual models, scaler, and metadata once (cached).
-    We load the 3 component models separately instead of the VotingClassifier
-    to avoid scikit-learn version mismatch issues.
+def get_bundle() -> dict[str, Any]:
+    """The validated model bundle, loaded once (cached).
+
+    ``load_bundle`` checks the bundle's feature names against the serving
+    schema (``FEATURE_COLUMNS``) and every component, and logs a warning for
+    each library whose installed version differs from the training one.
     """
-    global _models, _scaler, _metadata
-    if _models is None:
-        logger.info("Loading model artifacts from %s", MODELS_DIR)
-        _models = {
-            "lr": joblib.load(MODELS_DIR / "logistic_regression.pkl"),
-            "gb": joblib.load(MODELS_DIR / "gradient_boosting.pkl"),
-            "cat": joblib.load(MODELS_DIR / "catboost_model.pkl"),
-        }
-        _scaler = joblib.load(MODELS_DIR / "scaler.pkl")
-        with open(MODELS_DIR / "model_metadata.json") as f:
-            _metadata = json.load(f)
-        logger.info("All artifacts loaded successfully")
-    return _models, _scaler, _metadata
+    global _bundle
+    if _bundle is None:
+        path = MODELS_DIR / BUNDLE_FILENAME
+        logger.info("Loading model bundle %s", path)
+        _bundle = load_bundle(path, expected_features=FEATURE_COLUMNS)
+    return _bundle
 
 
-def _get_explainer() -> shap.TreeExplainer:
-    """Load SHAP TreeExplainer for model explanations (cached).
+def _metadata() -> dict[str, Any]:
+    return get_bundle().get("metadata") or {}
 
-    Uses the Gradient Boosting model because tree-based explainers
-    are fast and produce accurate SHAP values.
+
+def get_model_version() -> str:
+    """``model_version`` of the served bundle (training date + data hash)."""
+    return str(get_bundle()["model_version"])
+
+
+# ── Decision threshold ──────────────────────────────────────────────────────
+_threshold_cache: tuple[float | None, float] | None = None  # (override, resolved)
+
+
+def resolve_decision_threshold(metadata: dict[str, Any] | None, override: float | None) -> float:
+    """Return the serving cutoff: the trained value, unless explicitly overridden.
+
+    ``metadata["decision_threshold"]`` is written by src/train.py (cost-optimal
+    on out-of-fold training predictions). ``override`` is
+    ``settings.CHURN_THRESHOLD``; when set it wins, and a warning is logged if
+    it differs from the trained value. Metadata written before
+    ``decision_threshold`` existed falls back to
+    ``threshold_analysis["threshold"]`` with a warning (that value was tuned
+    on the test set; retrain to replace it).
+    """
+    metadata = metadata or {}
+    trained = metadata.get("decision_threshold")
+    if trained is None:
+        legacy = (metadata.get("threshold_analysis") or {}).get("threshold")
+        if legacy is not None:
+            logger.warning(
+                "model_metadata.json has no decision_threshold; using legacy "
+                "threshold_analysis.threshold=%.4f. Retrain (python -m src.train) "
+                "to get an out-of-fold threshold.", legacy,
+            )
+            trained = legacy
+
+    if override is not None:
+        if trained is None:
+            logger.warning(
+                "CHURN_THRESHOLD=%.4f is set and the model metadata has no "
+                "decision_threshold; using the override.", override,
+            )
+        elif not np.isclose(override, trained):
+            logger.warning(
+                "CHURN_THRESHOLD=%.4f overrides the trained decision_threshold=%.4f "
+                "from model_metadata.json.", override, trained,
+            )
+        return float(override)
+
+    if trained is None:
+        raise RuntimeError(
+            "No decision threshold: model_metadata.json lacks decision_threshold. "
+            "Retrain with `python -m src.train` or set CHURN_THRESHOLD."
+        )
+    return float(trained)
+
+
+def get_decision_threshold() -> float:
+    """Serving decision threshold (metadata, or the CHURN_THRESHOLD override).
+
+    Resolved once per override value so the mismatch warning is logged once,
+    not on every prediction.
+    """
+    global _threshold_cache
+    override = settings.CHURN_THRESHOLD
+    if _threshold_cache is None or _threshold_cache[0] != override:
+        _threshold_cache = (override, resolve_decision_threshold(_metadata(), override))
+    return _threshold_cache[1]
+
+
+# ── Risk bands ──────────────────────────────────────────────────────────────
+_legacy_band_warned = False
+
+
+def get_risk_bands() -> dict[str, Any] | None:
+    """OOF score-quantile band cutoffs from the model bundle, or None."""
+    bands = _metadata().get("risk_bands") or None
+    if bands and bands.get("labels") and bands.get("cutoffs"):
+        return bands
+    return None
+
+
+def risk_level_for(proba: float, threshold: float, risk_bands: dict[str, Any] | None) -> str:
+    """Relative risk band for a served probability.
+
+    Uses the out-of-fold score quantiles stored by src/train.py
+    (``risk_bands``). Metadata written before those existed falls back to the
+    old multiples-of-threshold rule, with a one-time warning.
+    """
+    global _legacy_band_warned
+    if risk_bands is not None:
+        return assign_risk_level(proba, risk_bands)
+    if not _legacy_band_warned:
+        logger.warning(
+            "model_metadata.json has no risk_bands; using legacy threshold-multiple "
+            "bands. Retrain (python -m src.train) to get OOF quantile bands."
+        )
+        _legacy_band_warned = True
+    return legacy_risk_level(proba, threshold)
+
+
+def get_ensemble_weights() -> dict[str, float]:
+    """Soft-voting weights per component key (``lr``/``gb``/``cat``), summing to 1."""
+    return normalized_weights(get_bundle())
+
+
+def _load_background() -> pd.DataFrame:
+    """Unscaled SHAP background rows stored in the model bundle."""
+    return get_bundle()["background"][FEATURE_COLUMNS]
+
+
+def get_explainer() -> EnsembleExplainer:
+    """SHAP explainer for the served ensemble (built once, then cached).
+
+    The API builds it at startup (api/main.py lifespan). It raises if shap
+    cannot be imported (e.g. Windows Application Control blocks its native
+    extension); predict_churn then falls back to the manual risk rules.
     """
     global _explainer
     if _explainer is None:
-        logger.info("Initialising SHAP TreeExplainer...")
-        models, _, _ = _load_artifacts()
-        _explainer = shap.TreeExplainer(models["gb"])
+        logger.info("Initialising SHAP ensemble explainer...")
+        bundle = get_bundle()
+        _explainer = EnsembleExplainer(
+            bundle["components"], get_ensemble_weights(), _load_background(),
+        )
         logger.info("SHAP explainer ready")
     return _explainer
 
 
-# ── Feature engineering (mirrors notebook preprocessing) ────────────────────
+# ── Feature encoding (shared with training) ─────────────────────────────────
 def _encode_customer(raw: dict) -> pd.DataFrame:
     """
-    Convert human-readable customer dict → model-ready feature vector.
-    Applies the same one-hot encoding and derived features used during training.
+    Convert a human-readable customer dict into the model feature vector.
+
+    Missing fields are filled from DEFAULT_CUSTOMER, then the record goes
+    through src.data_preprocessing.transform_record, the same transform that
+    builds the training data, so there is no separate serving encoder to
+    drift from training.
     """
-    row = {}
+    record = {**DEFAULT_CUSTOMER, **{k: v for k, v in raw.items() if v is not None}}
+    return transform_record(record)
 
-    # Binary mappings
-    yes_no = lambda v: 1 if str(v).lower() == "yes" else 0
-    row["gender"]           = 1 if raw.get("gender", "Male") == "Male" else 0
-    row["SeniorCitizen"]    = yes_no(raw.get("SeniorCitizen", "No"))
-    row["Partner"]          = yes_no(raw.get("Partner", "No"))
-    row["Dependents"]       = yes_no(raw.get("Dependents", "No"))
-    row["tenure"]           = float(raw.get("tenure", 0))
-    row["PhoneService"]     = yes_no(raw.get("PhoneService", "Yes"))
-    row["PaperlessBilling"] = yes_no(raw.get("PaperlessBilling", "No"))
-    row["MonthlyCharges"]   = float(raw.get("MonthlyCharges", 0))
-    row["TotalCharges"]     = float(raw.get("TotalCharges", 0))
 
-    # One-hot: MultipleLines
-    ml = raw.get("MultipleLines", "No")
-    row["MultipleLines_no phone service"] = 1 if ml == "No phone service" else 0
-    row["MultipleLines_yes"]              = 1 if ml == "Yes" else 0
+# ── Scoring ─────────────────────────────────────────────────────────────────
+def _score(customer_data: dict) -> tuple[float, pd.DataFrame]:
+    """Served ensemble P(churn) plus the (unscaled) feature row.
 
-    # One-hot: Internet-dependent services
-    inet = raw.get("InternetService", "DSL")
-    no_inet = (inet == "No")
+    Soft voting over the bundle's component pipelines (each applies its own
+    scaling), then the single post-averaging calibrator when training found
+    one was needed (bundle ``calibration.applied``; see src/calibration.py).
+    """
+    features = _encode_customer(customer_data)
+    proba = float(ensemble_proba(get_bundle(), features)[0])
+    return proba, features
 
-    for svc, col_prefix in [
-        ("OnlineSecurity",  "OnlineSecurity"),
-        ("OnlineBackup",    "OnlineBackup"),
-        ("DeviceProtection","DeviceProtection"),
-        ("TechSupport",     "TechSupport"),
-        ("StreamingTV",     "StreamingTV"),
-        ("StreamingMovies", "StreamingMovies"),
-    ]:
-        val = raw.get(svc, "No")
-        row[f"{col_prefix}_no internet service"] = 1 if no_inet or val == "No internet service" else 0
-        row[f"{col_prefix}_yes"]                 = 1 if (not no_inet and val == "Yes") else 0
 
-    # One-hot: InternetService
-    row["InternetService_fiber optic"] = 1 if inet == "Fiber optic" else 0
-    row["InternetService_no"]          = 1 if inet == "No" else 0
+# Fields re-scored by model_what_if, and the alternative values tried.
+WHAT_IF_FIELDS: dict[str, list[str]] = {
+    "Contract": ["Month-to-month", "One year", "Two year"],
+}
 
-    # One-hot: Contract
-    contract = raw.get("Contract", "Month-to-month")
-    row["Contract_one year"] = 1 if contract == "One year" else 0
-    row["Contract_two year"] = 1 if contract == "Two year" else 0
+WHAT_IF_LABEL = "model what-if (not causal)"
 
-    # One-hot: PaymentMethod
-    pm = raw.get("PaymentMethod", "Electronic check")
-    row["PaymentMethod_credit card (automatic)"] = 1 if pm == "Credit card (automatic)" else 0
-    row["PaymentMethod_electronic check"]        = 1 if pm == "Electronic check" else 0
-    row["PaymentMethod_mailed check"]            = 1 if pm == "Mailed check" else 0
 
-    # Derived features (same logic as 02_data_cleaning notebook)
-    tenure = max(row["tenure"], 1)
-    row["AvgMonthlyCharges"] = row["TotalCharges"] / tenure
+def model_what_if(customer_data: dict, base_proba: float | None = None) -> list[dict[str, Any]]:
+    """Re-score the customer with one field changed at a time.
 
-    # TenureGroup buckets
-    row["TenureGroup_1-2yr"] = 1 if 12 <= tenure < 24 else 0
-    row["TenureGroup_2-4yr"] = 1 if 24 <= tenure < 48 else 0
-    row["TenureGroup_4-6yr"] = 1 if 48 <= tenure      else 0
-
-    # TotalServices = count of active services
-    service_flags = [
-        row["PhoneService"],
-        row["MultipleLines_yes"],
-        row["OnlineSecurity_yes"],
-        row["OnlineBackup_yes"],
-        row["DeviceProtection_yes"],
-        row["TechSupport_yes"],
-        row["StreamingTV_yes"],
-        row["StreamingMovies_yes"],
-    ]
-    row["TotalServices"] = sum(service_flags)
-
-    # Build DataFrame in exact training column order
-    df = pd.DataFrame([row], columns=FEATURE_COLUMNS)
-    return df
+    This is a property of the predictive model, NOT a causal effect: every
+    other field (tenure, charges, ...) is held fixed, and the model learned
+    associations from observational data (customers who chose longer
+    contracts differ in many unrecorded ways). Measuring the real effect of
+    an offer needs an A/B test or an uplift model trained on treatment data.
+    """
+    record = {**DEFAULT_CUSTOMER, **{k: v for k, v in customer_data.items() if v is not None}}
+    if base_proba is None:
+        base_proba, _ = _score(record)
+    scenarios = []
+    for field, options in WHAT_IF_FIELDS.items():
+        current = record.get(field)
+        for value in options:
+            if value == current:
+                continue
+            proba, _ = _score({**record, field: value})
+            scenarios.append({
+                "field": field,
+                "from_value": str(current),
+                "to_value": value,
+                "churn_probability": round(proba, 4),
+                "delta_pp": round((proba - base_proba) * 100, 1),
+                "label": WHAT_IF_LABEL,
+            })
+    return scenarios
 
 
 # ── Public API ──────────────────────────────────────────────────────────────
@@ -203,59 +311,54 @@ def predict_churn(customer_data: dict) -> dict:
     Returns
     -------
     dict with keys:
-        churn_probability  – float 0-1
-        risk_level         – "Low" / "Medium" / "High" / "Very High"
-        risk_factors       – list[str] key drivers for this customer
-        recommendation     – str short retention suggestion
+        churn_probability  – float 0-1 (served ensemble score)
+        risk_level         – "Low" / "Medium" / "High" / "Very High": band of
+                             the score within the out-of-fold training score
+                             distribution (model_metadata.json -> risk_bands)
+        retention_flag     – bool, churn_probability >= decision_threshold
+                             (the cost-optimal action cutoff)
+        decision_threshold – float, the cutoff used for retention_flag
+        risk_factors       – list[str] SHAP attributions (associations, not causes)
+        risk_source        – "shap" or "manual"
+        model_what_if      – list[dict] re-scores with one field changed
+                             (model what-if, not causal)
+        customer_summary   – str
+        model_version      – str, version of the served model bundle
     """
-    models, scaler, metadata = _load_artifacts()
-    if scaler is None:
-        raise RuntimeError("Scaler failed to load from artifacts")
-    features = _encode_customer(customer_data)
-    features_scaled = pd.DataFrame(
-        scaler.transform(features), columns=features.columns
-    )
+    proba, features = _score(customer_data)
 
-    # Soft voting: average predicted probabilities from 3 models
-    probas = np.array([
-        m.predict_proba(features_scaled)[0][1]
-        for m in models.values()
-    ])
-    proba = float(probas.mean())
-
-    # Risk level — uses configurable threshold for the Low/Medium boundary
-    threshold = settings.CHURN_THRESHOLD
-    if proba < threshold * 0.5:
-        risk = "Low"
-    elif proba < threshold:
-        risk = "Medium"
-    elif proba < threshold * 1.5:
-        risk = "High"
-    else:
-        risk = "Very High"
+    # Two separate outputs: the relative band (OOF score quantiles) and the
+    # binary decision at the trained threshold (CHURN_THRESHOLD overrides).
+    threshold = get_decision_threshold()
+    risk = risk_level_for(proba, threshold, get_risk_bands())
+    retention_flag = bool(proba >= threshold)
 
     # Detect key risk factors using SHAP (model-based),
     # with fallback to manual rules if SHAP fails.
     try:
-        risk_factors = _detect_risk_factors_shap(features_scaled.values, features)
+        risk_factors = _detect_risk_factors_shap(features)
         risk_source = "shap"
         logger.debug("SHAP risk factors computed (%d factors)", len(risk_factors))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - any SHAP failure falls back to manual rules
         risk_factors = _detect_risk_factors(customer_data, proba)
         risk_source = "manual"
         logger.warning("SHAP failed, using manual fallback: %s", exc)
 
     logger.info(
-        "Prediction complete: probability=%.4f, risk=%s, source=%s",
-        proba, risk, risk_source,
+        "Prediction complete: probability=%.4f, risk=%s, flag=%s, source=%s",
+        proba, risk, retention_flag, risk_source,
     )
 
     return {
         "churn_probability": round(float(proba), 4),
         "risk_level": risk,
+        "retention_flag": retention_flag,
+        "decision_threshold": round(float(threshold), 4),
         "risk_factors": risk_factors,
         "risk_source": risk_source,
+        "model_what_if": model_what_if(customer_data, proba),
         "customer_summary": _build_customer_summary(customer_data),
+        "model_version": get_model_version(),
     }
 
 
@@ -307,12 +410,19 @@ def _format_shap_factor(feature: str, shap_value: float, feat_value: float) -> s
     Parameters
     ----------
     feature    : encoded column name (e.g. "Contract_two year")
-    shap_value : SHAP contribution (positive = pushes toward churn)
+    shap_value : SHAP contribution in probability units (0.05 = +5 percentage
+                 points of churn probability; positive pushes toward churn)
     feat_value : raw feature value for this customer
     """
     label = _FEATURE_LABELS.get(feature, feature)
-    pct = abs(shap_value) * 100
+    pp = abs(shap_value) * 100
+    # Worded as an attribution of the model's score (vs. the background
+    # average), not as an effect of changing the feature for this customer.
     direction = "increases" if shap_value > 0 else "decreases"
+    effect = (
+        f"{direction} the model's churn score by {pp:.1f} percentage points "
+        "vs. the average customer"
+    )
 
     # For binary features interpret the 0/1 value
     if feat_value in (0.0, 1.0) and feature not in (
@@ -320,65 +430,63 @@ def _format_shap_factor(feature: str, shap_value: float, feat_value: float) -> s
         "AvgMonthlyCharges", "TotalServices",
     ):
         status = "Yes" if feat_value == 1 else "No"
-        return f"{label}: {status} — {direction} risk by {pct:.1f}%"
+        return f"{label}: {status} — {effect}"
 
     # For numeric features include the value
     if feature == "tenure":
-        return f"{label}: {int(feat_value)} months — {direction} risk by {pct:.1f}%"
+        return f"{label}: {int(feat_value)} months — {effect}"
     if feature in ("MonthlyCharges", "TotalCharges", "AvgMonthlyCharges"):
-        return f"{label}: ${feat_value:,.2f} — {direction} risk by {pct:.1f}%"
+        return f"{label}: ${feat_value:,.2f} — {effect}"
     if feature == "TotalServices":
-        return f"{label}: {int(feat_value)} — {direction} risk by {pct:.1f}%"
+        return f"{label}: {int(feat_value)} — {effect}"
 
-    return f"{label} — {direction} risk by {pct:.1f}%"
+    return f"{label} — {effect}"
+
+
+def explain_customer(customer_data: dict) -> Explanation:
+    """SHAP explanation of the served ensemble probability for one customer.
+
+    ``base_value + values.sum()`` equals the probability returned by
+    predict_churn (values are in probability units). Requires shap.
+    """
+    return get_explainer().explain(_encode_customer(customer_data))[0]
 
 
 def _detect_risk_factors_shap(
-    features_scaled: np.ndarray,
     features_df: pd.DataFrame,
     top_n: int = settings.SHAP_TOP_N,
 ) -> list[str]:
     """Use SHAP to find the features that most influence THIS prediction.
 
-    Unlike the manual heuristic rules, this reflects what the model
-    actually learned and is personalised to each individual customer.
+    The SHAP values explain the whole served ensemble (LR + GB + CatBoost,
+    weighted as in model_metadata.json) in probability units, so each
+    factor's number is its contribution in percentage points of churn
+    probability relative to the background average.
 
     Parameters
     ----------
-    features_scaled : scaled feature array (output of scaler.transform)
-    features_df     : unscaled DataFrame (to display original values)
-    top_n           : how many top risk factors to return
+    features_df : unscaled single-row feature frame (model input and the
+                  values shown to the user)
+    top_n       : how many top risk factors to return
 
     Returns
     -------
     list[str]  human-readable risk factor descriptions
     """
-    explainer = _get_explainer()
-    shap_values = explainer.shap_values(features_scaled)
+    explanation = get_explainer().explain(features_df)[0]
 
-    # Handle models that return [class_0_shap, class_1_shap]
-    if isinstance(shap_values, list):
-        shap_values = shap_values[1]  # Take Churn (class 1) contributions
-
-    # Build a DataFrame of feature impacts
     impacts = pd.DataFrame({
-        "feature": features_df.columns,
-        "shap_value": shap_values[0],                   # SHAP for this row
-        "feat_value": features_df.iloc[0].values,        # Original values
+        "feature": explanation.feature_names,
+        "shap_value": explanation.values,
+        "feat_value": features_df[explanation.feature_names].iloc[0].values,
     })
-
-    # Sort by absolute impact (most influential first)
     impacts["abs_impact"] = impacts["shap_value"].abs()
-    impacts = impacts.sort_values("abs_impact", ascending=False)
+    top = impacts.sort_values("abs_impact", ascending=False).head(top_n)
 
-    # Take the top_n most impactful features
-    top = impacts.head(top_n)
-
-    factors = [
+    return [
         _format_shap_factor(row["feature"], row["shap_value"], row["feat_value"])
         for _, row in top.iterrows()
     ]
-    return factors
 
 
 # ── Fallback: manual heuristic rules ────────────────────────────────────────
@@ -430,8 +538,8 @@ def _build_customer_summary(data: dict) -> str:
 
 
 def get_model_metadata() -> dict[str, Any]:
-    """Return model metadata (performance, training date, etc.)."""
-    _, _, metadata = _load_artifacts()
-    if metadata is None:
+    """Return model metadata (performance, lineage, model_version, etc.)."""
+    metadata = _metadata()
+    if not metadata:
         raise RuntimeError("Model metadata not loaded")
     return metadata
