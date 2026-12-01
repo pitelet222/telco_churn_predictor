@@ -182,6 +182,26 @@ API uses to encode each request, so training and serving features cannot drift.
 
 ## Model Performance
 
+### Deployed model (bundle `20261130.122746`, `dvc repro`)
+
+Source of truth: `models/model_metadata.json`. The decision threshold is chosen on **out-of-fold training predictions** (cost FN:FP = 5:1). The test set is scored only once.
+
+| Metric | Value |
+|---|---|
+| Test ROC-AUC | **0.848** |
+| Test PR-AUC | 0.662 |
+| CV ROC-AUC (train, repeated 5×3) | 0.849 ± 0.008 |
+| Train–test ROC-AUC gap | 0.017 |
+| Brier score | 0.134 |
+| Decision threshold (OOF) | **0.18** |
+| Recall @ threshold | **88.8%** |
+| Precision @ threshold | 46.4% |
+| Accuracy @ threshold | 69.8% |
+
+**Why these numbers changed:** the previous version picked its threshold (0.17) on the test set. That made the reported recall and precision optimistic. On top of that, the API encoded `TotalServices` and `TenureGroup` differently from training, so served predictions did not match the evaluated model. Both problems are fixed. Ranking quality is unchanged (ROC-AUC 0.848). The operating-point metrics are now honest out-of-sample estimates.
+
+The comparison tables below come from the original notebook run (threshold 0.5). They are kept as a model-selection reference.
+
 ### Models Evaluated
 
 All metrics below (except where noted) use the default 0.5 decision threshold, so models can be compared on equal footing.
@@ -515,7 +535,7 @@ customer = {
 response = requests.post("http://127.0.0.1:8000/predict", json=customer)
 print(response.json())
 # → {"churn_probability": 0.7576, "risk_level": "Very High", "retention_flag": true,
-#    "decision_threshold": 0.17, "model_what_if": [...], ...}
+#    "decision_threshold": 0.18, "model_what_if": [...], ...}
 ```
 
 ---
